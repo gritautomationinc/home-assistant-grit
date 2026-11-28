@@ -153,13 +153,26 @@ if os.environ.get("GRIT_HUB_HA_SMOKE") == "1":
             assert f"grit_hub_{entry.entry_id}_pressure_pressure-one_pressure" in unique_ids
             assert f"grit_hub_{entry.entry_id}_climate_climate-one_temperature" in unique_ids
 
+            locate_entity_id = registry.async_get_entity_id(
+                "button", DOMAIN, "grit_hub_gate_gate-one_locate"
+            )
+            assert locate_entity_id is not None
+            await hass.services.async_call(
+                "button",
+                "press",
+                {"entity_id": locate_entity_id},
+                blocking=True,
+            )
             await hass.services.async_call(
                 "grit_hub",
                 "locate_device",
                 {"device_type": "gate", "device_id": "gate-one"},
                 blocking=True,
             )
-            assert hub_server.app["locate_calls"] == [("gate", "gate-one")]
+            assert hub_server.app["locate_calls"] == [
+                ("gate", "gate-one"),
+                ("gate", "gate-one"),
+            ]
 
             assert await hass.config_entries.async_unload(entry.entry_id)
             await hass.async_block_till_done()
