@@ -3,6 +3,13 @@
 All notable project changes are recorded here. This project uses semantic
 versioning for public releases.
 
+## 0.3.2 — 2026-11-28
+
+### Fixed
+
+- Give the approved integration icon a transparent PNG background outside its
+  rounded outline.
+
 ## 0.3.1 — 2026-11-27
 
 ### Fixed
