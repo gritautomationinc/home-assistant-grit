@@ -16,6 +16,7 @@ if os.environ.get("GRIT_HUB_HA_SMOKE") == "1":
     from unittest.mock import patch
 
     from homeassistant.config_entries import ConfigEntryState
+    from homeassistant.helpers import entity_registry as er
 
     from custom_components.grit_hub.const import (
         CONF_BASE_URL,
@@ -55,14 +56,39 @@ if os.environ.get("GRIT_HUB_HA_SMOKE") == "1":
                 }
             )
 
-        async def _empty_collection(_request: web.Request) -> web.Response:
-            return web.json_response([])
+        collections = {
+            "gate": [{"id": "gate-one", "displayName": "Test Gate"}],
+            "airquality": [
+                {
+                    "id": "air-one",
+                    "displayName": "Test Air",
+                    "controlType": "inline",
+                    "overrideOnTimer": 30,
+                }
+            ],
+            "climate": [{"id": "climate-one", "displayName": "Test Climate"}],
+            "pressure": [{"id": "pressure-one", "displayName": "Test Pressure"}],
+        }
+
+        async def _collection(request: web.Request, device_type: str) -> web.Response:
+            return web.json_response(collections.get(device_type, []))
+
+        async def _locate(request: web.Request) -> web.Response:
+            request.app["locate_calls"].append(
+                (request.match_info["device_type"], request.match_info["device_id"])
+            )
+            return web.json_response({"ok": True})
 
         app = web.Application()
         app.router.add_get("/health-check", _health_check)
         app.router.add_get("/api/hub", _hub)
         for device_type in DEVICE_TYPES:
-            app.router.add_get(f"/api/{device_type}", _empty_collection)
+            app.router.add_get(
+                f"/api/{device_type}",
+                lambda request, device_type=device_type: _collection(request, device_type),
+            )
+        app["locate_calls"] = []
+        app.router.add_get("/api/device/locate/{device_type}/{device_id}", _locate)
         return await aiohttp_server(app)
 
 
@@ -114,6 +140,26 @@ if os.environ.get("GRIT_HUB_HA_SMOKE") == "1":
             assert await hass.config_entries.async_setup(entry.entry_id)
             await hass.async_block_till_done()
             assert entry.state is ConfigEntryState.LOADED
+
+            registry = er.async_get(hass)
+            unique_ids = {
+                entity.unique_id
+                for entity in er.async_entries_for_config_entry(
+                    registry, entry.entry_id
+                )
+            }
+            assert f"grit_hub_gate_gate-one_locate" in unique_ids
+            assert f"grit_hub_{entry.entry_id}_airquality_air-one_density25" in unique_ids
+            assert f"grit_hub_{entry.entry_id}_pressure_pressure-one_pressure" in unique_ids
+            assert f"grit_hub_{entry.entry_id}_climate_climate-one_temperature" in unique_ids
+
+            await hass.services.async_call(
+                "grit_hub",
+                "locate_device",
+                {"device_type": "gate", "device_id": "gate-one"},
+                blocking=True,
+            )
+            assert hub_server.app["locate_calls"] == [("gate", "gate-one")]
 
             assert await hass.config_entries.async_unload(entry.entry_id)
             await hass.async_block_till_done()
