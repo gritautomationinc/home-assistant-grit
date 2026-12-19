@@ -758,7 +758,7 @@ class GritHubConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         return GritHubOptionsFlow(config_entry)
 
 
-class GritHubOptionsFlow(config_entries.OptionsFlow):
+class GritHubOptionsFlow(config_entries.OptionsFlowWithReload):
     """Configure polling options."""
 
     def __init__(self, config_entry) -> None:
