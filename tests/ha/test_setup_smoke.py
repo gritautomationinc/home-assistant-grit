@@ -550,3 +550,33 @@ if os.environ.get("GRIT_HUB_HA_SMOKE") == "1":
             assert hass.states.get(status.entity_id).state == "auto"
             assert await hass.config_entries.async_unload(entry.entry_id)
             await hass.async_block_till_done()
+
+    @pytest.mark.asyncio
+    async def test_transient_health_logging(hass, hub_server, caplog):
+        """HA marks a failed poll unavailable without logging the transient error."""
+        from custom_components.grit_hub.api import GritHubApiError
+
+        entry = _entry(hass, hub_server)
+        with (
+            patch("custom_components.grit_hub.mqtt_live.GritLiveMqtt.start", _mqtt_start_smoke),
+            patch("custom_components.grit_hub.mqtt_live.GritLiveMqtt.stop", _mqtt_stop_smoke),
+        ):
+            assert await hass.config_entries.async_setup(entry.entry_id)
+            coordinator = entry.runtime_data.coordinator
+            await coordinator._update_task
+            error = GritHubApiError("GET /health-check timed out")
+            error.__cause__ = TimeoutError()
+            caplog.clear()
+            with patch.object(coordinator.api, "health_check", side_effect=error):
+                await coordinator.async_refresh()
+            assert not coordinator.last_update_success
+            assert "health" in coordinator._pending
+            assert not any(
+                "Error fetching grit_hub data" in record.message
+                for record in caplog.records if record.levelno >= 30
+            )
+            await coordinator.async_refresh()
+            assert coordinator.last_update_success
+            assert "health" not in coordinator._pending
+            assert await hass.config_entries.async_unload(entry.entry_id)
+            assert coordinator._deadline is None

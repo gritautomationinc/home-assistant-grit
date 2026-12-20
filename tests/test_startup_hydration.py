@@ -86,23 +86,106 @@ class StartupHydrationTests(unittest.IsolatedAsyncioTestCase):
         with (
             mock.patch.object(coordinator_module, "_RECONCILIATION_RESPONSE_TIMEOUT", 0),
             mock.patch.object(coordinator_module, "_GRITLOCK_STARTUP_WINDOW", 0),
-            self.assertLogs(coordinator_module._LOGGER.name, "WARNING") as logs,
+            self.assertNoLogs(coordinator_module._LOGGER.name, "WARNING"),
         ):
             await reconnect()
-            await reconnect()
-            self.assertEqual(api.telemetry_calls.count(("gate", "gate-one")), 2)
-            self.assertEqual(api.telemetry_calls.count(("trigger", "trigger-one")), 2)
-            first = "\n".join(logs.output)
-            self.assertEqual(first.count("reconciliation was incomplete"), 1)
-            self.assertEqual(first.count("GRITLock startup state hydration"), 1)
+            deadline = instance._deadline
+            self.assertAlmostEqual(deadline.when() - asyncio.get_running_loop().time(),
+                                   600, delta=2)
             instance.data["devices"]["gate"].append({"id": "gate-two"})
             await reconnect()
-            self.assertIn("gate #2", logs.output[-1])
-            with mock.patch.object(coordinator_module, "_STARTUP_WARNING_INTERVAL", 0):
-                await reconnect()
-            combined = "\n".join(logs.output)
-            self.assertEqual(combined.count("reconciliation was incomplete"), 3)
-            self.assertEqual(combined.count("GRITLock startup state hydration"), 2)
+            self.assertEqual(api.telemetry_calls.count(("gate", "gate-one")), 2)
+            self.assertIs(instance._deadline, deadline)
+        deadline.cancel()
+        with self.assertLogs(coordinator_module._LOGGER.name, "WARNING") as logs:
+            instance._expire()
+            instance.set_mqtt_connected(False)
+            self.assertIsNone(instance._deadline)
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn("gate #2", logs.output[0])
+        self.assertIn("GRITLock", logs.output[0])
+
+    async def test_disconnect_recovery_and_unload(self):
+        instance, _ = self.coordinator({})
+        with self.assertNoLogs(coordinator_module._LOGGER.name, "WARNING"):
+            instance.set_mqtt_connected(True)
+            instance.set_mqtt_connected(False)
+            first = instance._deadline
+            instance.set_mqtt_connected(True)
+            self.assertFalse(instance._pending)
+            instance.set_mqtt_connected(False)
+            self.assertIs(first, instance._deadline)
+            retry = instance._retry
+            await instance.async_stop_state_reconciliation()
+            self.assertTrue(first.cancelled())
+            self.assertTrue(retry.cancelled())
+
+    async def test_health_failure_is_unavailable_but_quiet_until_expiry(self):
+        instance, api = self.coordinator({})
+        error = coordinator_module.GritHubApiError("GET /health-check timed out")
+        error.__cause__ = TimeoutError()
+        with self.assertNoLogs(coordinator_module._LOGGER.name, "WARNING"):
+            with mock.patch.object(api, "health_check", side_effect=error):
+                with self.assertRaises(coordinator_module.UpdateFailed) as failure:
+                    await instance._async_update_data()
+                instance.logger.error("Error fetching %s data: %s", "grit_hub",
+                                      failure.exception)
+            self.assertIn("health", instance._pending)
+            await instance._async_update_data()
+            self.assertNotIn("health", instance._pending)
+        with self.assertLogs(coordinator_module._LOGGER.name, "ERROR"):
+            instance.logger.error("Unexpected error: %s", ValueError())
+
+    async def test_broker_outage_expires_without_more_messages(self):
+        instance, _ = self.coordinator({})
+        instance.set_mqtt_connected(True)
+        with mock.patch.object(coordinator_module, "_RECOVERY_GRACE", 0.01):
+            instance.set_mqtt_connected(False)
+            with self.assertLogs(coordinator_module._LOGGER.name, "WARNING") as logs:
+                await asyncio.sleep(0.05)
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn("MQTT connection lost", logs.output[0])
+
+    async def test_late_gate_response_clears_only_that_failure(self):
+        instance, _ = self.coordinator({"gate": [{"id": "gate-one"}]})
+        instance.set_mqtt_connected(True)
+        with (
+            mock.patch.object(coordinator_module, "_RECONCILIATION_RESPONSE_TIMEOUT", 0),
+            self.assertNoLogs(coordinator_module._LOGGER.name, "WARNING"),
+        ):
+            instance.start_state_reconciliation()
+            await self.wait_until_idle(instance)
+            self.assertIn("devices", instance._pending)
+            instance._defer("health", "GRIT health check failed")
+            instance.handle_mqtt_message(
+                "hub-expected", "gate", "gate-one", "tel", {"open": True, "sts": 1}
+            )
+            self.assertNotIn("devices", instance._pending)
+            self.assertIn("health", instance._pending)
+
+    async def test_retry_requests_missing_telemetry(self):
+        instance, api = self.coordinator({"gate": [{"id": "gate-one"}]})
+        instance.set_mqtt_connected(True)
+        with mock.patch.object(coordinator_module, "_RECONCILIATION_RESPONSE_TIMEOUT", 0):
+            instance.start_state_reconciliation()
+            await self.wait_until_idle(instance)
+            instance._retry.cancel()
+            instance._retry_pending()
+            await self.wait_until_idle(instance)
+        self.assertEqual(api.telemetry_calls.count(("gate", "gate-one")), 2)
+
+    async def test_only_current_online_snapshots_resolve_gate_warning(self):
+        instance, api = self.coordinator({"gate": [{"id": "one"}, {"id": "two"}]})
+        instance.set_mqtt_connected(True)
+        instance.display_snapshots["gate", "two"] = {"open": True}
+        api.get_display_snapshot = mock.AsyncMock(
+            side_effect=lambda kind, key: {"open": False} if key == "one" else {}
+        )
+        with mock.patch.object(coordinator_module, "_RECONCILIATION_RESPONSE_TIMEOUT", 0):
+            instance.start_state_reconciliation()
+            await self.wait_until_idle(instance)
+        self.assertIn("gate #2", instance._pending["devices"])
+        self.assertNotIn("gate #1", instance._pending["devices"])
 
     async def test_unverified_inventory_cannot_retire_devices_on_later_error(self):
         instance, api = self.coordinator({})
@@ -146,6 +229,7 @@ class StartupHydrationTests(unittest.IsolatedAsyncioTestCase):
         with mock.patch.object(coordinator_module, "_RECONCILIATION_RESPONSE_TIMEOUT", 0):
             instance.start_state_reconciliation()
             await self.wait_until_idle(instance)
+        self.assertNotIn("devices", instance._pending)
         for row in gates:
             gate = COVER_MODULE.GritHubGateCover(instance, "gate", row)
             self.assertFalse(gate.is_closed)
@@ -419,7 +503,7 @@ class StartupHydrationTests(unittest.IsolatedAsyncioTestCase):
                 "_RECONCILIATION_RESPONSE_TIMEOUT",
                 0.01,
             ),
-            self.assertLogs(coordinator_module._LOGGER.name, "WARNING") as logs,
+            self.assertLogs(coordinator_module._LOGGER.name, "DEBUG") as logs,
         ):
             self.assertTrue(instance.start_state_reconciliation())
             await self.wait_until_idle(instance)
@@ -668,7 +752,7 @@ class StartupHydrationTests(unittest.IsolatedAsyncioTestCase):
         )
         with self.assertLogs(
             coordinator_module._LOGGER.name,
-            "WARNING",
+            "DEBUG",
         ) as logs:
             self.assertTrue(instance.start_state_reconciliation())
             await self.wait_until_idle(instance)
@@ -1246,7 +1330,7 @@ class StartupHydrationTests(unittest.IsolatedAsyncioTestCase):
                 "_GRITLOCK_STARTUP_QUIET_TIME",
                 0.01,
             ),
-            self.assertLogs(coordinator_module._LOGGER.name, "WARNING"),
+            self.assertLogs(coordinator_module._LOGGER.name, "DEBUG"),
         ):
             self.assertTrue(instance.start_state_reconciliation())
             await self.wait_until_idle(instance)
@@ -1282,7 +1366,7 @@ class StartupHydrationTests(unittest.IsolatedAsyncioTestCase):
                 "_GRITLOCK_STARTUP_WINDOW",
                 0.01,
             ),
-            self.assertLogs(coordinator_module._LOGGER.name, "WARNING"),
+            self.assertLogs(coordinator_module._LOGGER.name, "DEBUG"),
         ):
             instance.set_mqtt_connected(True)
             self.assertTrue(instance.start_state_reconciliation())

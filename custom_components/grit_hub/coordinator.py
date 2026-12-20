@@ -116,7 +116,24 @@ _MAX_CONFIRM_TIMEOUT = REST_DISCOVERY_TIMEOUT * 6
 _GRITLOCK_SETTLE_TIME = 0.25
 _MAX_GRITLOCK_OBSERVATIONS = 64
 _GRITLOCK_STARTUP_WINDOW = _RECONCILIATION_RESPONSE_TIMEOUT
-_STARTUP_WARNING_INTERVAL = 60.0
+_RECOVERY_GRACE = 600.0
+_RETRY_INTERVAL = 30.0
+
+
+class _TransientHealthFailure(UpdateFailed):
+    """A failed poll already tracked by the recovery timer."""
+
+
+class _CoordinatorLogger(logging.LoggerAdapter):
+    """Keep HA's normal failed-update semantics without a duplicate error."""
+
+    def error(self, msg, *args, **kwargs):
+        if args and isinstance(args[-1], _TransientHealthFailure):
+            self.debug(msg, *args, **kwargs)
+        else:
+            super().error(msg, *args, **kwargs)
+
+
 _GRITLOCK_STARTUP_QUIET_TIME = _GRITLOCK_SETTLE_TIME
 _MAX_MQTT_STATE_WAITERS = 64
 
@@ -629,7 +646,7 @@ class GritHubCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     ) -> None:
         super().__init__(
             hass,
-            _LOGGER,
+            _CoordinatorLogger(_LOGGER, {}),
             name=DOMAIN,
             update_interval=timedelta(seconds=scan_interval),
         )
@@ -674,7 +691,12 @@ class GritHubCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._reconciliation_task: asyncio.Task[None] | None = None
         self._reconcile_again = False
         self._reconciliation_enabled = True
-        self._startup_warnings: dict[str, tuple[str, float]] = {}
+        self._pending: dict[str, str] = {}
+        self._missing_devices: dict[tuple[str, str], str] = {}
+        self._deadline: asyncio.TimerHandle | None = None
+        self._retry: asyncio.TimerHandle | None = None
+        self._stable: asyncio.TimerHandle | None = None
+        self._reported = False
         self._startup_hydration: _StartupHydration | None = None
         self._gritlock_startup_snapshot: (
             _GritlockStartupSnapshot | None
@@ -1893,6 +1915,7 @@ class GritHubCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             source=source,
             participants=participants,
         )
+        self._resolved("lock")
         self.async_update_listeners()
         self._wake_mqtt_state_waiters()
         return True
@@ -2392,25 +2415,76 @@ class GritHubCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 == self._mqtt_connection_generation
                 and self.gritlock_state is None
             ):
-                self._warn_incomplete_startup(
-                    "GRITLock startup state hydration was incomplete"
-                )
+                self._defer("lock", "GRITLock startup state hydration was incomplete")
 
-    def _warn_incomplete_startup(self, message: str, detail: str = "") -> None:
-        """Keep the latest summary per warning across a short reconnect burst."""
-        now = time.monotonic()
-        previous = self._startup_warnings.get(message)
-        if (
-            previous
-            and previous[0] == detail
-            and now - previous[1] < _STARTUP_WARNING_INTERVAL
-        ):
+    def _defer(self, kind: str, detail: str) -> None:
+        """Share a single monotonic deadline across a reconnect burst."""
+        if not self._reconciliation_enabled:
             return
-        self._startup_warnings[message] = (detail, now)
-        if detail:
-            _LOGGER.warning("%s (%s)", message, detail)
-        else:
-            _LOGGER.warning(message)
+        _LOGGER.debug("%s", detail)
+        self._pending[kind] = detail
+        if self._stable:
+            self._stable.cancel()
+            self._stable = None
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        if not self._deadline and not self._reported:
+            self._deadline = loop.call_later(_RECOVERY_GRACE, self._expire)
+        if not self._retry:
+            self._retry = loop.call_later(_RETRY_INTERVAL, self._retry_pending)
+
+    def _defer_devices(self, detail: str) -> None:
+        self._defer("devices", f"GRIT device state reconciliation was incomplete ({detail})")
+
+    def _resolved(self, kind: str) -> None:
+        if self._pending.pop(kind, None) is None or self._pending:
+            return
+        if self._retry:
+            self._retry.cancel()
+            self._retry = None
+        # Brief reconnects must not buy another ten minutes.
+        if self._deadline or self._reported:
+            self._stable = asyncio.get_running_loop().call_later(
+                _RETRY_INTERVAL, self._reset_recovery
+            )
+
+    def _reset_recovery(self) -> None:
+        for handle in (self._deadline, self._retry, self._stable):
+            if handle:
+                handle.cancel()
+        self._deadline = self._retry = self._stable = None
+        self._reported = False
+        self._pending.clear()
+        self._missing_devices.clear()
+
+    def _check_lock(self) -> None:
+        if self.gritlock_state is not None:
+            self._resolved("lock")
+
+    def _expire(self) -> None:
+        self._deadline = None
+        self._check_lock()
+        if self._pending:
+            self._reported = True
+            _LOGGER.warning("GRIT still unavailable or incomplete after 10 minutes: %s",
+                            "; ".join(self._pending.values()))
+
+    def _retry_pending(self) -> None:
+        self._retry = None
+        self._check_lock()
+        if not self._pending:
+            return
+        if self._mqtt_connected and self._reconciliation_task is None:
+            if "lock" in self._pending and self._gritlock_startup_task is None:
+                self._begin_gritlock_startup_snapshot()
+            if "lock" in self._pending or "devices" in self._pending:
+                self.start_state_reconciliation()
+        # Paho and DataUpdateCoordinator own broker and health retries.
+        self._retry = asyncio.get_running_loop().call_later(
+            _RETRY_INTERVAL, self._retry_pending
+        )
 
     def set_mqtt_connected(self, connected: bool) -> bool:
         """Update broker state on the event loop and notify once per change."""
@@ -2421,8 +2495,11 @@ class GritHubCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._mqtt_connection_generation += 1
         self._mqtt_connected = connected
         if connected:
+            self._resolved("mqtt")
             self._begin_gritlock_startup_snapshot()
         else:
+            self._defer("mqtt", "GRIT MQTT connection lost")
+            self._missing_devices.clear()
             self.cancel_state_reconciliation()
             self.display_snapshots.clear()
             self._cancel_rfid_event_refreshes()
@@ -2469,6 +2546,7 @@ class GritHubCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     async def async_stop_state_reconciliation(self) -> None:
         """Cancel and await telemetry work during unload or failed setup."""
         self._reconciliation_enabled = False
+        self._reset_recovery()
         tasks = list(self._meters.values())
         self._meters.clear()
         self._idle_checks.clear()
@@ -2533,9 +2611,10 @@ class GritHubCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 if not self._reconcile_again:
                     break
             if incomplete:
-                self._warn_incomplete_startup(
-                    "GRIT device state reconciliation was incomplete", incomplete
-                )
+                self._defer_devices(incomplete)
+            else:
+                self._resolved("devices")
+            self._check_lock()
             self._reconcile_again = False
         except asyncio.CancelledError:
             raise
@@ -2566,6 +2645,7 @@ class GritHubCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     async def _async_request_device_telemetry(self) -> str | None:
         """Return a redacted summary of missing startup data, if any."""
+        self._missing_devices.clear()
         data = self.data if isinstance(self.data, dict) else {}
         devices = data.get("devices")
         if not isinstance(devices, dict):
@@ -2636,6 +2716,10 @@ class GritHubCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._startup_hydration = session
         semaphore = asyncio.Semaphore(_RECONCILIATION_CONCURRENCY)
 
+        # Only this pass's validated online snapshots count for display
+        # recovery. They never satisfy MQTT waiters or confirm commands.
+        displayed_gates: set[tuple[str, str]] = set()
+
         async def read_display(kind, key):
             context = self._snapshot_context(devices, kind, key)
             if context is None:
@@ -2648,6 +2732,8 @@ class GritHubCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if (self._startup_hydration is session and self._mqtt_connected
                     and context == self._snapshot_context(self.data["devices"], kind, key)):
                 self.display_snapshots[kind, key] = snapshot
+                if kind == "gate" and isinstance(snapshot.get("open"), bool):
+                    displayed_gates.add((kind, key))
                 self.async_update_listeners()
 
         async def request_one(
@@ -2692,12 +2778,16 @@ class GritHubCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return "telemetry pass timed out"
         finally:
             self._clear_startup_hydration(session)
-        missing = [labels[target] for target, ok in zip(targets, results) if not ok]
-        if truncated:
-            missing.append("target limit reached")
-        if inventory_incomplete:
-            missing.append("missing or duplicate inventory IDs")
-        return ", ".join(missing) or None
+        self._missing_devices = {
+            target: labels[target]
+            for target, ok in zip(targets, results)
+            if not ok and target not in session.observed_targets
+            and target not in displayed_gates
+        }
+        if truncated or inventory_incomplete:
+            reason = "target limit reached" if truncated else "missing or duplicate inventory IDs"
+            _LOGGER.warning("GRIT device state reconciliation was incomplete (%s)", reason)
+        return ", ".join(self._missing_devices.values()) or None
 
     async def _async_request_target_telemetry(
         self,
@@ -3223,6 +3313,7 @@ class GritHubCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             source=_GRITLOCK_SOURCE_REST_SEED,
             participants=participants,
         )
+        self._resolved("lock")
         self.async_update_listeners()
         return True
 
@@ -3422,7 +3513,15 @@ class GritHubCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             await self.api.health_check()
             data["health"] = {"reachable": True}
         except GritHubApiError as err:
+            if previous_data and (
+                isinstance(err.__cause__, (TimeoutError, ConnectionError))
+                or getattr(err, "http_status", None) in (502, 503, 504)
+                or str(err).endswith("failed due to a client error")
+            ):
+                self._defer("health", "GRIT health check failed")
+                raise _TransientHealthFailure(str(err)) from err
             raise UpdateFailed(str(err)) from err
+        self._resolved("health")
 
         try:
             refreshed_hub = await self.api.get_hub()
@@ -3891,6 +3990,20 @@ class GritHubCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         for field in updates:
             next_observations[field] = self._mqtt_receive_sequence
         next_state[_FIELD_OBSERVATIONS_KEY] = next_observations
+
+        # A valid response may arrive just after the bounded request window.
+        target = (device_type, normalized_device_id)
+        if (
+            target in self._missing_devices
+            and device_type == "gate"
+            and root_message_type in _GATE_STARTUP_RESPONSE_TYPES
+            and ("open" in updates or "position" in updates)
+        ):
+            del self._missing_devices[target]
+            if self._missing_devices:
+                self._defer_devices(", ".join(self._missing_devices.values()))
+            else:
+                self._resolved("devices")
 
         self._record_startup_hydration(
             device_type,

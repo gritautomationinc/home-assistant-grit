@@ -668,7 +668,7 @@ class GritLiveMqtt:
         if success:
             _LOGGER.info("GRIT MQTT connection closed")
         else:
-            _LOGGER.warning("GRIT MQTT connection lost")
+            _LOGGER.debug("GRIT MQTT connection lost")
 
     def _on_message(self, client: Any, _userdata: Any, message: Any) -> None:
         """Validate topic first, then pass a decoded MQTT message onward."""

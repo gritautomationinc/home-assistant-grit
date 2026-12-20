@@ -2330,7 +2330,7 @@ class CoordinatorReconciliationTests(unittest.IsolatedAsyncioTestCase):
 
         with self.assertLogs(
             coordinator_module._LOGGER.name,
-            level="WARNING",
+            level="DEBUG",
         ) as logs:
             self.assertTrue(instance.start_state_reconciliation())
             await self.wait_until_idle(instance)
@@ -2358,7 +2358,7 @@ class CoordinatorReconciliationTests(unittest.IsolatedAsyncioTestCase):
             0.01,
         ), self.assertLogs(
             coordinator_module._LOGGER.name,
-            level="WARNING",
+            level="DEBUG",
         ) as logs:
             self.assertTrue(instance.start_state_reconciliation())
             task = instance._reconciliation_task
@@ -2381,7 +2381,7 @@ class CoordinatorReconciliationTests(unittest.IsolatedAsyncioTestCase):
 
         with self.assertLogs(
             coordinator_module._LOGGER.name,
-            level="WARNING",
+            level="DEBUG",
         ) as logs:
             self.assertTrue(instance.start_state_reconciliation())
             task = instance._reconciliation_task
@@ -2496,7 +2496,7 @@ class CoordinatorReconciliationTests(unittest.IsolatedAsyncioTestCase):
         instance = self.coordinator(api)
         instance.set_mqtt_connected(True)
 
-        with self.assertLogs(coordinator_module._LOGGER.name, level="WARNING") as logs:
+        with self.assertLogs(coordinator_module._LOGGER.name, level="DEBUG") as logs:
             self.assertTrue(instance.start_state_reconciliation())
             await self.wait_until_idle(instance)
         calls_after_failure = list(api.telemetry_calls)

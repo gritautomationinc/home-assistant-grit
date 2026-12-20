@@ -952,7 +952,7 @@ class GritLiveMqttTests(unittest.TestCase):
             username=FABRICATED_USERNAME,
             password=FABRICATED_PASSWORD,
         )
-        with self.assertLogs(MQTT_MODULE._LOGGER, level="INFO") as captured:
+        with self.assertLogs(MQTT_MODULE._LOGGER, level="DEBUG") as captured:
             with self._paho_patch(factory):
                 self.assertTrue(client.start())
             fake = factory.instances[0]
