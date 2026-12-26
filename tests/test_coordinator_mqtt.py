@@ -2750,6 +2750,74 @@ class CoordinatorReconciliationTests(unittest.IsolatedAsyncioTestCase):
                     await asyncio.wait_for(confirmation, timeout=1)
                 )
 
+    async def leave_stale_unlock_then_lock(self, instance):
+        """Repeat one unlock after consensus, then lock all but that Trigger."""
+        unlocked = tuple((f"trigger-{i}", 1, 0) for i in range(3))
+        await self.settle_gritlock(instance, unlocked)
+        self.assertIs(instance.gritlock_state, False)
+        # A repeated report opens a new burst that waits for the other two.
+        await self.settle_gritlock(instance, (("trigger-2", 1, 0),))
+        self.assertIs(instance.gritlock_state, False)
+        boundary = instance.mqtt_receive_sequence
+        await self.settle_gritlock(
+            instance, (("trigger-0", 1, 1), ("trigger-1", 1, 1))
+        )
+        self.assertIsNone(instance.gritlock_state)
+        return boundary
+
+    async def test_late_trigger_resolves_disagreement(self):
+        instance = self.gritlock_instance(3)
+        await self.leave_stale_unlock_then_lock(instance)
+
+        await self.settle_gritlock(instance, (("trigger-2", 1, 1),))
+        self.assertIs(instance.gritlock_state, True)
+        self.assertEqual(
+            instance.gritlock_evidence_source,
+            coordinator_module._GRITLOCK_SOURCE_LIVE,
+        )
+
+    async def test_late_trigger_confirms_command_after_disagreement(self):
+        instance = self.gritlock_instance(3)
+        boundary = await self.leave_stale_unlock_then_lock(instance)
+        confirmation = asyncio.create_task(
+            instance.async_wait_for_gritlock_state(
+                True,
+                after_connection_generation=instance.mqtt_connection_generation,
+                after_receive_sequence=boundary,
+                timeout=0.5,
+            )
+        )
+        await asyncio.sleep(0)
+        self.assertFalse(confirmation.done())
+        await self.settle_gritlock(instance, (("trigger-2", 1, 1),))
+        self.assertTrue(await asyncio.wait_for(confirmation, timeout=1))
+
+    async def test_carried_reports_cannot_confirm_a_newer_command(self):
+        instance = self.gritlock_instance(3)
+        await self.leave_stale_unlock_then_lock(instance)
+        boundary = instance.mqtt_receive_sequence
+
+        await self.settle_gritlock(instance, (("trigger-2", 1, 1),))
+        self.assertIs(instance.gritlock_state, True)
+        self.assertFalse(
+            await instance.async_wait_for_gritlock_state(
+                True,
+                after_connection_generation=instance.mqtt_connection_generation,
+                after_receive_sequence=boundary,
+                timeout=0.01,
+            )
+        )
+
+    async def test_superseded_report_is_not_carried_after_disagreement(self):
+        instance = self.gritlock_instance(3)
+        await self.leave_stale_unlock_then_lock(instance)
+        # A later Hub poll replaced trigger-0's live report with "unlocked".
+        instance._trigger_lock_reports.pop("trigger-0")
+        instance.data["devices"]["trigger"][0]["gritLockState"] = False
+
+        await self.settle_gritlock(instance, (("trigger-2", 1, 1),))
+        self.assertIsNone(instance.gritlock_state)
+
     async def test_timeout_preserves_last_valid_state(self):
         instance = self.gritlock_instance(1)
         await self.settle_gritlock(
