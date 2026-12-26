@@ -2990,6 +2990,36 @@ class GritHubCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         observed = set(burst.observations)
         return len(set(participants) - observed)
 
+    def _disagreeing_gritlock_reports(self) -> dict[str, _GritlockObservation]:
+        """Return live reports a late Trigger can still bring into agreement.
+
+        Settling a disagreement closes its burst. Without these reports the
+        next Trigger would wait for peers that have already reported. Receive
+        sequences are kept, so old reports still cannot confirm a new command.
+        """
+        observation = self._gritlock_state_observation
+        if (
+            observation is None
+            or observation.source != _GRITLOCK_SOURCE_DISAGREEMENT
+            or observation.connection_generation
+            != self._mqtt_connection_generation
+        ):
+            return {}
+        reports = {}
+        for trigger in self.data["devices"]["trigger"]:
+            trigger_id = _telemetry_identifier(trigger)
+            report = self._live_trigger_locks.get(trigger_id)
+            if (
+                report is not None
+                and trigger_id in observation.participants
+                and report.receive_sequence
+                >= observation.first_receive_sequence
+                # Drop a report that a newer status or Hub poll contradicts.
+                and self.trigger_lock_state(trigger) is report.locked
+            ):
+                reports[trigger_id] = report
+        return reports
+
     def _apply_gritlock_observation(
         self,
         trigger_id: str,
@@ -3038,7 +3068,7 @@ class GritHubCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if burst is None:
             burst = _GritlockBurst(
                 connection_generation=self._mqtt_connection_generation,
-                observations={},
+                observations=self._disagreeing_gritlock_reports(),
             )
             self._gritlock_live_burst = burst
 
