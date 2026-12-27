@@ -133,6 +133,19 @@ class StartupHydrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("open", gate.mqtt_state)
         self.assertIsNone(instance._gate_retry)
 
+    async def test_position_response_finishes_request_but_keeps_retry(self):
+        instance, api = self.coordinator({"gate": [{"id": "one"}]})
+        instance.set_mqtt_connected(True)
+        api.telemetry_hook = lambda kind, key: instance.handle_mqtt_message(
+            "hub-expected", kind, key, "sts", {"p": 80, "sts": 1}
+        )
+        instance.start_state_reconciliation()
+        await self.wait_until_idle(instance)
+        self.assertEqual(instance._missing_gates, {("gate", "one")})
+        timer = instance._gate_retry
+        await instance.async_stop_state_reconciliation()
+        self.assertTrue(timer.cancelled())
+
     async def test_late_gate_report_and_disconnect_stop_retries(self):
         instance, api = self.coordinator({"gate": [{"id": "one"}, {"id": "two"}]})
         instance.set_mqtt_connected(True)

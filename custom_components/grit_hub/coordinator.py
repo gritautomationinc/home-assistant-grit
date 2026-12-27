@@ -2104,7 +2104,7 @@ class GritHubCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             or device_type != "gate"
             or root_message_type not in _GATE_STARTUP_RESPONSE_TYPES
             or not isinstance(updates, dict)
-            or "open" not in updates
+            or ("open" not in updates and "position" not in updates)
         ):
             return False, False
 
@@ -2740,8 +2740,7 @@ class GritHubCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._clear_startup_hydration(session)
         missing = [
             labels[target] for target, ok in zip(targets, results)
-            if not ok and target not in session.observed_targets
-            and (target[0] != "gate" or target in self._missing_gates)
+            if (target in self._missing_gates if target[0] == "gate" else not ok)
         ]
         if truncated:
             missing.append("target limit reached")
