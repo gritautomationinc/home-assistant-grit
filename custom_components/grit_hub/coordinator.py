@@ -1975,11 +1975,13 @@ class GritHubCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
         # Read carried evidence only after the quiet window. A Hub poll can
         # supersede any of these readings while the final report settles.
-        carried = self._disagreeing_gritlock_reports()
-        if carried:
-            merged = {**carried, **burst.observations}
-            if len(merged) <= _MAX_GRITLOCK_OBSERVATIONS:
-                burst = replace(burst, observations=merged)
+        carried = self._disagreeing_gritlock_reports(burst)
+        if carried is not None:
+            # The newest report can itself have been superseded. Never
+            # merge the raw burst back over validated participant readings.
+            if not burst.observations.keys() & carried.keys():
+                return False
+            burst = replace(burst, observations=carried)
         state, participants, disagreement = self._evaluate_gritlock_burst(
             burst
         )
@@ -3061,7 +3063,9 @@ class GritHubCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         observed = set(burst.observations)
         return len(set(participants) - observed)
 
-    def _disagreeing_gritlock_reports(self) -> dict[str, _GritlockObservation]:
+    def _disagreeing_gritlock_reports(
+        self, burst: _GritlockBurst
+    ) -> dict[str, _GritlockObservation] | None:
         """Return live reports a late Trigger can still bring into agreement.
 
         Settling a disagreement closes its burst. Without these reports the
@@ -3075,16 +3079,23 @@ class GritHubCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             or observation.connection_generation
             != self._mqtt_connection_generation
         ):
-            return {}
+            return None
+        participants, usable = self._rest_gritlock_participants(
+            reporters=frozenset(burst.observations)
+        )
+        if not usable:
+            # Preserve the existing reporter fallback without mixing groups.
+            return None
         reports = {}
-        for trigger in self.data.get("devices", {}).get("trigger", []):
+        for trigger in self.data["devices"]["trigger"]:
             if not isinstance(trigger, dict):
                 continue
             trigger_id = _telemetry_identifier(trigger)
             report = self._live_trigger_locks.get(trigger_id)
             if (
                 report is not None
-                and trigger_id in observation.participants
+                and trigger_id in participants
+                and (trigger_id in observation.participants or trigger_id in burst.observations)
                 and report.receive_sequence
                 >= observation.first_receive_sequence
                 # Drop a report that a newer status or Hub poll contradicts.
@@ -3211,9 +3222,9 @@ class GritHubCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._gritlock_live_burst is not None
             or self.gritlock_evidence_source == _GRITLOCK_SOURCE_LIVE
         ):
-            if self.trigger_lock_state(device) is None or (
-                self.gritlock_evidence_source == _GRITLOCK_SOURCE_DISAGREEMENT
-                and trigger_id not in self._gritlock_live_burst.observations
+            if (
+                self.trigger_lock_state(device) is None
+                or self.gritlock_evidence_source == _GRITLOCK_SOURCE_DISAGREEMENT
             ):
                 self._trigger_lock_reports[trigger_id] = status
             return True

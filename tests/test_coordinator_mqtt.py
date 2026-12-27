@@ -2822,11 +2822,16 @@ class CoordinatorReconciliationTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await asyncio.wait_for(confirmation, timeout=1))
 
     async def test_poll_during_settlement_invalidates_carried_lock(self):
+        for contradicted in (0, 2):
+            with self.subTest(contradicted=contradicted):
+                await self.check_poll_during_settlement(contradicted)
+
+    async def check_poll_during_settlement(self, contradicted):
         instance = self.gritlock_instance(3)
         boundary = await self.leave_stale_unlock_then_lock(instance)
         self.emit_gritlock(instance, (("trigger-2", 1, 1),))
         instance.api.collections["trigger"] = [
-            {"id": f"trigger-{n}", "gritLockEnabled": True, "gritLockState": n != 0}
+            {"id": f"trigger-{n}", "gritLockEnabled": True, "gritLockState": n != contradicted}
             for n in range(3)
         ]
         await instance._async_update_data()
