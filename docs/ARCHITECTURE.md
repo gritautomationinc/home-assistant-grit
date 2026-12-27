@@ -205,8 +205,10 @@ one-frame burst.
 All selected participants must agree on `gls`. Unanimous one publishes Locked,
 unanimous zero publishes Unlocked, and complete selected-participant
 disagreement publishes Unknown. The disagreeing live reports carry into the
-next burst with their original receive sequences unless a newer status or Hub
-poll contradicts them, so a late Trigger can complete consensus. Malformed,
+next settlement with their original receive sequences unless a newer status or
+Hub poll contradicts them. A late Trigger can complete consensus. If that
+recovery spans a command boundary, confirmation still requires a fresh live
+report from every participant after the command, even across quiet intervals. Malformed,
 incomplete, overflowing, timed-out, or unsettled evidence publishes no new authority and preserves the last valid
 state. Participation for a settling burst is evaluated against the latest
 usable REST inventory at settle time (latest inventory wins).

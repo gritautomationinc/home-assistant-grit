@@ -1970,6 +1970,13 @@ class GritHubCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         ):
             return False
 
+        # Read carried evidence only after the quiet window. A Hub poll can
+        # supersede any of these readings while the final report settles.
+        carried = self._disagreeing_gritlock_reports()
+        if carried:
+            merged = {**carried, **burst.observations}
+            if len(merged) <= _MAX_GRITLOCK_OBSERVATIONS:
+                burst = replace(burst, observations=merged)
         state, participants, disagreement = self._evaluate_gritlock_burst(
             burst
         )
@@ -1985,6 +1992,8 @@ class GritHubCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             rest_participants, rest_usable = self._rest_gritlock_participants()
             if rest_usable and rest_participants:
                 if not force:
+                    # A command may span two settled groups after recovery.
+                    self._wake_mqtt_state_waiters()
                     return False
                 self._gritlock_live_burst = None
                 self._cancel_gritlock_settle_task()
@@ -2902,6 +2911,28 @@ class GritHubCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     return None
                 return report.explicitly_participating is not False and report.locked is expected
             observation = self._gritlock_state_observation
+            burst = self._gritlock_live_burst
+            if (
+                observation is not None
+                and observation.source == _GRITLOCK_SOURCE_LIVE
+                and observation.first_receive_sequence <= after_receive_sequence
+                < observation.last_receive_sequence
+                and observation.state is expected
+                and burst is not None and not burst.overflowed
+                and burst.last_received_monotonic is not None
+                and time.monotonic() - burst.last_received_monotonic >= _GRITLOCK_SETTLE_TIME
+            ):
+                # Recovery used pre-command evidence. Confirm independently
+                # only if every participant has since sent a fresh gl-d.
+                participants, usable = self._rest_gritlock_participants()
+                if usable and participants == observation.participants and all(
+                    (report := self._live_trigger_locks.get(tid)) is not None
+                    and report.receive_sequence > after_receive_sequence
+                    and report.locked is expected
+                    and self._trigger_lock_reports.get(tid) is report
+                    for tid in participants
+                ):
+                    return True
             if (
                 observation is None
                 or observation.connection_generation
@@ -3006,7 +3037,9 @@ class GritHubCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         ):
             return {}
         reports = {}
-        for trigger in self.data["devices"]["trigger"]:
+        for trigger in self.data.get("devices", {}).get("trigger", []):
+            if not isinstance(trigger, dict):
+                continue
             trigger_id = _telemetry_identifier(trigger)
             report = self._live_trigger_locks.get(trigger_id)
             if (
@@ -3068,7 +3101,7 @@ class GritHubCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if burst is None:
             burst = _GritlockBurst(
                 connection_generation=self._mqtt_connection_generation,
-                observations=self._disagreeing_gritlock_reports(),
+                observations={},
             )
             self._gritlock_live_burst = burst
 
@@ -3138,7 +3171,10 @@ class GritHubCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._gritlock_live_burst is not None
             or self.gritlock_evidence_source == _GRITLOCK_SOURCE_LIVE
         ):
-            if self.trigger_lock_state(device) is None:
+            if self.trigger_lock_state(device) is None or (
+                self.gritlock_evidence_source == _GRITLOCK_SOURCE_DISAGREEMENT
+                and trigger_id not in self._gritlock_live_burst.observations
+            ):
                 self._trigger_lock_reports[trigger_id] = status
             return True
 

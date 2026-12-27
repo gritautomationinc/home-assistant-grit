@@ -2808,6 +2808,35 @@ class CoordinatorReconciliationTests(unittest.IsolatedAsyncioTestCase):
             )
         )
 
+    async def test_new_command_split_across_recovered_consensus(self):
+        instance = self.gritlock_instance(3)
+        await self.leave_stale_unlock_then_lock(instance)
+        boundary = instance.mqtt_receive_sequence
+        confirmation = asyncio.create_task(instance.async_wait_for_gritlock_state(
+            True, after_connection_generation=instance.mqtt_connection_generation,
+            after_receive_sequence=boundary, timeout=0.5,
+        ))
+        await self.settle_gritlock(instance, (("trigger-2", 1, 1),))
+        self.assertFalse(confirmation.done())
+        await self.settle_gritlock(instance, (("trigger-0", 1, 1), ("trigger-1", 1, 1)))
+        self.assertTrue(await asyncio.wait_for(confirmation, timeout=1))
+
+    async def test_poll_during_settlement_invalidates_carried_lock(self):
+        instance = self.gritlock_instance(3)
+        boundary = await self.leave_stale_unlock_then_lock(instance)
+        self.emit_gritlock(instance, (("trigger-2", 1, 1),))
+        instance.api.collections["trigger"] = [
+            {"id": f"trigger-{n}", "gritLockEnabled": True, "gritLockState": n != 0}
+            for n in range(3)
+        ]
+        await instance._async_update_data()
+        await asyncio.wait_for(instance._gritlock_settle_task, timeout=1)
+        self.assertIsNone(instance.gritlock_state)
+        self.assertFalse(await instance.async_wait_for_gritlock_state(
+            True, after_connection_generation=instance.mqtt_connection_generation,
+            after_receive_sequence=boundary, timeout=0.01,
+        ))
+
     async def test_superseded_report_is_not_carried_after_disagreement(self):
         instance = self.gritlock_instance(3)
         await self.leave_stale_unlock_then_lock(instance)
