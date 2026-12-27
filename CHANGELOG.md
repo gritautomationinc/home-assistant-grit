@@ -3,6 +3,11 @@
 All notable project changes are recorded here. This project uses semantic
 versioning for public releases.
 
+## 0.6.1 — 2026-12-26
+
+- Recover the Hub GRITLock state when a Trigger reports late. Commands still require fresh confirmation from participating Triggers.
+- Retry missing gate states after reconnect without refreshing healthy devices. A servo angle alone does not determine open or closed.
+
 ## 0.6.0 — 2026-12-19
 
 - Show the open or closed state reported by GRIT, including gates whose servo angles exceed 100 degrees. Calibration stays in GRIT.
