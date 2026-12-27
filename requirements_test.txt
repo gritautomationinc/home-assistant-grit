@@ -18,3 +18,7 @@ pytest-homeassistant==2026.11.1
 pytest==9.0.3
 pytest-asyncio==1.4.0
 pytest-aiohttp==1.1.1
+
+# The 2026.11.1 test fixture patches habluetooth.util.recover_adapter.
+# Pin the working version from the v0.6.0 smoke run. 10.0.1 lacks that helper.
+habluetooth==9.0.0
