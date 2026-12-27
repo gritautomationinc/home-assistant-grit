@@ -104,6 +104,61 @@ class StartupHydrationTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(combined.count("reconciliation was incomplete"), 3)
             self.assertEqual(combined.count("GRITLock startup state hydration"), 2)
 
+    async def test_reconnect_retries_only_missing_gate_until_display_recovers(self):
+        instance, api = self.coordinator({
+            "gate": [{"id": "one"}, {"id": "two"}], "trigger": [{"id": "t"}],
+        })
+        instance.set_mqtt_connected(True)
+        instance.display_snapshots["gate", "two"] = {"open": True}
+        instance.set_mqtt_connected(False)
+        instance.set_mqtt_connected(True)
+        api.get_display_snapshot = mock.AsyncMock(
+            side_effect=lambda kind, key: {"open": False} if key == "one" else {}
+        )
+        with mock.patch.object(coordinator_module, "_RECONCILIATION_RESPONSE_TIMEOUT", 0):
+            instance.start_state_reconciliation()
+            await self.wait_until_idle(instance)
+            self.assertEqual(instance._missing_gates, {("gate", "two")})
+            instance.handle_mqtt_message("hub-expected", "gate", "two", "tel", {"position": 90})
+            self.assertEqual(instance._missing_gates, {("gate", "two")})
+            api.telemetry_calls.clear()
+            api.get_display_snapshot = mock.AsyncMock(return_value={"open": True})
+            instance._gate_retry.cancel()
+            instance._retry_missing_gates()
+            await self.wait_until_idle(instance)
+        self.assertEqual(api.telemetry_calls, [("gate", "two")])
+        api.get_display_snapshot.assert_awaited_once_with("gate", "two")
+        gate = COVER_MODULE.GritHubGateCover(instance, "gate", {"id": "two"})
+        self.assertIs(gate.is_closed, False)
+        self.assertNotIn("open", gate.mqtt_state)
+        self.assertIsNone(instance._gate_retry)
+
+    async def test_position_response_finishes_request_but_keeps_retry(self):
+        instance, api = self.coordinator({"gate": [{"id": "one"}]})
+        instance.set_mqtt_connected(True)
+        api.telemetry_hook = lambda kind, key: instance.handle_mqtt_message(
+            "hub-expected", kind, key, "sts", {"p": 80, "sts": 1}
+        )
+        instance.start_state_reconciliation()
+        await self.wait_until_idle(instance)
+        self.assertEqual(instance._missing_gates, {("gate", "one")})
+        timer = instance._gate_retry
+        await instance.async_stop_state_reconciliation()
+        self.assertTrue(timer.cancelled())
+
+    async def test_late_gate_report_and_disconnect_stop_retries(self):
+        instance, api = self.coordinator({"gate": [{"id": "one"}, {"id": "two"}]})
+        instance.set_mqtt_connected(True)
+        with mock.patch.object(coordinator_module, "_RECONCILIATION_RESPONSE_TIMEOUT", 0):
+            instance.start_state_reconciliation()
+            await self.wait_until_idle(instance)
+            instance.handle_mqtt_message("hub-expected", "gate", "one", "tel", {"open": False})
+            self.assertEqual(instance._missing_gates, {("gate", "two")})
+            timer = instance._gate_retry
+            instance.set_mqtt_connected(False)
+            self.assertTrue(timer.cancelled())
+            self.assertFalse(instance._missing_gates)
+
     async def test_unverified_inventory_cannot_retire_devices_on_later_error(self):
         instance, api = self.coordinator({})
         api.hub["id"] = "hub-expected"
