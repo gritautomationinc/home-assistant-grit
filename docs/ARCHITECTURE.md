@@ -117,7 +117,10 @@ waits, the overall pass, target count, and request concurrency are bounded.
 During repeated reconnects, the coordinator logs identical incomplete
 reconciliation and GRITLock startup warnings once per minute per entry.
 Changed reconciliation details appear immediately. Every reconnect still
-starts the normal refresh.
+starts the normal refresh. After a pass, retry only gates missing a usable
+open/closed state every 30 seconds. Skip offline gates until online again.
+A late live state or a validated online display snapshot ends that retry.
+Disconnect and unload cancel pending retries.
 
 GRITLock collection opens synchronously with the ready MQTT connection, before
 the asynchronous refresh pass can send a request. Trigger refreshes are
@@ -139,7 +142,7 @@ supported Home Assistant APIs, and reloads once.
 
 | State | Authoritative evidence |
 | --- | --- |
-| Gate | MQTT live state, including fresh requested `/sts` or `/tel` startup telemetry; individual online Hub gate position is a display fallback only |
+| Gate | MQTT live state, including fresh requested `/sts` or `/tel` startup telemetry; individual online Hub gate state is a display fallback only |
 | RFID | Strict individual `GET /api/rfid/{id}` boolean `state` (Hub in-memory observation); exact MQTT `s`/`st`/`sts` invalidate and request a coalesced refresh |
 | GRITLock | One latest immutable observation published by current-connection startup `/sts` or `/tel` `gls`, a naturally settled live `/gl-d` burst, or explicit disagreement |
 | Collector | Strict individual `GET /api/collector/{id}` detail; proven MQTT may supplement displayed state |
@@ -147,7 +150,7 @@ supported Home Assistant APIs, and reloads once.
 
 Startup, reconnect and Refresh All also read individual gate and controllable
 air quality records. Only matching online IDs can supply a display snapshot.
-The integration keeps `gatePosition` and boolean air filter `state` outside
+The integration keeps boolean gate and air filter `state` outside
 the MQTT observation store. These values may lag the hardware. The Hub can
 derive filter state from its desired setting. A snapshot cannot advance
 command evidence or satisfy a waiting telemetry response.
@@ -160,15 +163,8 @@ wait against the same latest-observation channel for matching fresh live `/gl-d`
 authority. The LED writes via REST and requires a newer matching full hub
 refresh. No current displayed value or HTTP success alone confirms a command.
 
-For gates, compact MQTT field `p` is a bounded 0--100 servo reading. The
-cover uses the REST calibration endpoints `gateClosed` and `gateOpen` to
-display the observed travel as a percentage. For position-only reports on
-`/sts`, `/tel`, `/mv-d`, `/p` and `/st`, the closer endpoint determines the state, with ties
-treated as closed as on the Hub. An explicit state takes priority.
-The display inference alone cannot confirm a command. A position-only
-confirmation still requires the original observation (at most 65 for closed,
-at least 75 for open) to agree with the displayed state.
-Firmware may encode the reading as a number or bounded numeric text.
+For gates, a servo angle alone cannot determine whether a gate is open or
+closed. The cover requires a reported boolean state and shows no percentage.
 Startup `/sts` or `/tel`, plus
 live `/mv-d`, `/p`, and `/st` observations, enter the same sanitized per-device
 state path. Hub command `/mv` is ignored as state. Gate `/s` currently still

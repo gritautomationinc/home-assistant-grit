@@ -117,6 +117,7 @@ _GRITLOCK_SETTLE_TIME = 0.25
 _MAX_GRITLOCK_OBSERVATIONS = 64
 _GRITLOCK_STARTUP_WINDOW = _RECONCILIATION_RESPONSE_TIMEOUT
 _STARTUP_WARNING_INTERVAL = 60.0
+_GATE_RETRY_INTERVAL = 30.0
 _GRITLOCK_STARTUP_QUIET_TIME = _GRITLOCK_SETTLE_TIME
 _MAX_MQTT_STATE_WAITERS = 64
 
@@ -674,6 +675,8 @@ class GritHubCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._reconciliation_task: asyncio.Task[None] | None = None
         self._reconcile_again = False
         self._reconciliation_enabled = True
+        self._gate_retry: asyncio.TimerHandle | None = None
+        self._missing_gates: set[tuple[str, str]] = set()
         self._startup_warnings: dict[str, tuple[str, float]] = {}
         self._startup_hydration: _StartupHydration | None = None
         self._gritlock_startup_snapshot: (
@@ -2101,7 +2104,7 @@ class GritHubCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             or device_type != "gate"
             or root_message_type not in _GATE_STARTUP_RESPONSE_TYPES
             or not isinstance(updates, dict)
-            or ("open" not in updates and "position" not in updates)
+            or "open" not in updates
         ):
             return False, False
 
@@ -2452,7 +2455,12 @@ class GritHubCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if not waiter.done():
                 waiter.set_result(None)
 
-    def start_state_reconciliation(self) -> bool:
+    def _retry_missing_gates(self) -> None:
+        self._gate_retry = None
+        if self._missing_gates:
+            self.start_state_reconciliation(retry_gates=True)
+
+    def start_state_reconciliation(self, *, retry_gates: bool = False) -> bool:
         """Start or coalesce one gate/RFID/trigger reconciliation pass."""
         if not self._reconciliation_enabled or not self._mqtt_connected:
             return False
@@ -2460,14 +2468,21 @@ class GritHubCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if task is not None and not task.done():
             self._reconcile_again = True
             return False
+        if self._gate_retry:
+            self._gate_retry.cancel()
+            self._gate_retry = None
         self._reconcile_again = False
         self._reconciliation_task = asyncio.create_task(
-            self._async_reconciliation_loop()
+            self._async_reconciliation_loop(retry_gates)
         )
         return True
 
     def cancel_state_reconciliation(self) -> None:
         """Cancel any in-flight telemetry reconciliation pass."""
+        if self._gate_retry:
+            self._gate_retry.cancel()
+            self._gate_retry = None
+        self._missing_gates.clear()
         self._reconcile_again = False
         self._clear_startup_hydration()
         self._clear_gritlock_startup_snapshot()
@@ -2527,7 +2542,7 @@ class GritHubCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             await asyncio.gather(settle_task, return_exceptions=True)
         self._wake_mqtt_state_waiters()
 
-    async def _async_reconciliation_loop(self) -> None:
+    async def _async_reconciliation_loop(self, retry_gates: bool) -> None:
         current_task = asyncio.current_task()
         incomplete = None
         try:
@@ -2538,7 +2553,8 @@ class GritHubCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 ):
                     break
                 self._reconcile_again = False
-                incomplete = await self._async_request_device_telemetry()
+                incomplete = await self._async_request_device_telemetry(retry_gates)
+                retry_gates = False  # A queued manual refresh always covers all devices.
                 if not self._reconcile_again:
                     break
             if incomplete:
@@ -2561,6 +2577,10 @@ class GritHubCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 self._reconcile_again = False
                 if restart:
                     self.start_state_reconciliation()
+                elif self._missing_gates and self._mqtt_connected and self._reconciliation_enabled:
+                    self._gate_retry = asyncio.get_running_loop().call_later(
+                        _GATE_RETRY_INTERVAL, self._retry_missing_gates
+                    )
 
     @staticmethod
     def _snapshot_context(devices, kind, key):
@@ -2573,7 +2593,7 @@ class GritHubCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return None
         return (kind, row.get("controlType"))
 
-    async def _async_request_device_telemetry(self) -> str | None:
+    async def _async_request_device_telemetry(self, retry_gates: bool) -> str | None:
         """Return a redacted summary of missing startup data, if any."""
         data = self.data if isinstance(self.data, dict) else {}
         devices = data.get("devices")
@@ -2629,6 +2649,19 @@ class GritHubCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
         truncated = len(targets) > _RECONCILIATION_MAX_TARGETS
         targets = targets[:_RECONCILIATION_MAX_TARGETS]
+        gates = {target for target in targets if target[0] == "gate"}
+        if retry_gates:
+            self._missing_gates.intersection_update(gates)
+            targets = [
+                target for target in targets
+                if target in self._missing_gates
+                and self._snapshot_context(devices, *target) is not None
+            ]
+        else:
+            self._missing_gates = gates
+            for row in devices.get("gate", []):
+                if isinstance(row, dict) and isinstance(row.get(MQTT_STATE_KEY, {}).get("open"), bool):
+                    self._missing_gates.discard(("gate", _telemetry_identifier(row)))
         response_targets = {
             target for target in targets if target[0] == "gate"
         }
@@ -2645,6 +2678,8 @@ class GritHubCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._startup_hydration = session
         semaphore = asyncio.Semaphore(_RECONCILIATION_CONCURRENCY)
 
+        # Only this pass's validated online snapshots count for display
+        # recovery. They never satisfy MQTT waiters or confirm commands.
         async def read_display(kind, key):
             context = self._snapshot_context(devices, kind, key)
             if context is None:
@@ -2657,6 +2692,8 @@ class GritHubCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if (self._startup_hydration is session and self._mqtt_connected
                     and context == self._snapshot_context(self.data["devices"], kind, key)):
                 self.display_snapshots[kind, key] = snapshot
+                if kind == "gate" and isinstance(snapshot.get("open"), bool):
+                    self._missing_gates.discard((kind, key))
                 self.async_update_listeners()
 
         async def request_one(
@@ -2701,7 +2738,11 @@ class GritHubCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return "telemetry pass timed out"
         finally:
             self._clear_startup_hydration(session)
-        missing = [labels[target] for target, ok in zip(targets, results) if not ok]
+        missing = [
+            labels[target] for target, ok in zip(targets, results)
+            if not ok and target not in session.observed_targets
+            and (target[0] != "gate" or target in self._missing_gates)
+        ]
         if truncated:
             missing.append("target limit reached")
         if inventory_incomplete:
@@ -3958,6 +3999,8 @@ class GritHubCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             next_observations[field] = self._mqtt_receive_sequence
         next_state[_FIELD_OBSERVATIONS_KEY] = next_observations
 
+        if device_type == "gate" and isinstance(updates.get("open"), bool):
+            self._missing_gates.discard(("gate", normalized_device_id))
         self._record_startup_hydration(
             device_type,
             normalized_device_id,
