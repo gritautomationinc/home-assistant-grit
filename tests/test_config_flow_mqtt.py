@@ -245,6 +245,7 @@ def _install_stubs():
     config_entries = types.ModuleType("homeassistant.config_entries")
     config_entries.ConfigFlow = ConfigFlow
     config_entries.OptionsFlow = OptionsFlow
+    config_entries.OptionsFlowWithReload = OptionsFlow  # Simulate reload in HA smoke tests.
 
     core = types.ModuleType("homeassistant.core")
     core.callback = lambda function: function
