@@ -3,6 +3,11 @@
 All notable project changes are recorded here. This project uses semantic
 versioning for public releases.
 
+## 0.6.2 — 2026-12-29
+
+- Apply scan interval changes to inventory and tool current readings automatically. Saving a change briefly reconnects MQTT.
+- Show the interval chosen during setup in Configure until a different value is saved.
+
 ## 0.6.1 — 2026-12-26
 
 - Recover the Hub GRITLock state when a Trigger reports late. Commands still require fresh confirmation from participating Triggers.
