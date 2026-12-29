@@ -111,7 +111,9 @@ separately stated and explicitly authorized manual procedure.
 
 ## Options and reconfiguration
 
-The Options flow changes only the REST scan interval.
+The scan interval controls fallback REST polling when the Hub event stream is
+unavailable. Changing it reloads the integration. A healthy stream uses the
+existing API token and does not need a separate login.
 
 Use **Reconfigure** to change API and MQTT connection settings. Leave the API
 token blank to preserve the stored token. Leave the MQTT password blank only

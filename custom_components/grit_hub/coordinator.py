@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import Counter
+from contextlib import aclosing
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 import logging
@@ -654,6 +655,8 @@ class GritHubCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.tool_currents = {}
         self._tool_snapshot = {}
         self._meter_interval = scan_interval
+        self._event_task: asyncio.Task[None] | None = None
+        self._streaming = False
         self._live_trigger_locks = {}
 
         self.display_snapshots: dict[tuple[str, str], dict] = {}
@@ -2496,6 +2499,10 @@ class GritHubCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         """Cancel and await telemetry work during unload or failed setup."""
         self._reconciliation_enabled = False
         tasks = list(self._meters.values())
+        if self._event_task:
+            tasks.append(self._event_task)
+            self._event_task = None
+        self._streaming = False
         self._meters.clear()
         self._idle_checks.clear()
         if self._update_task:
@@ -3343,6 +3350,198 @@ class GritHubCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.async_update_listeners()
         return True
 
+    async def _open_events(self):
+        """Require the Hub's initial clientId, not just a successful HTTP response."""
+        stream = self.api.events()
+        try:
+            async with asyncio.timeout(8):
+                if (await anext(stream, (None, None)))[0] != "clientId":
+                    raise GritHubApiError("Missing stream greeting")
+        except BaseException:
+            await stream.aclose()
+            raise
+        return stream
+
+    async def async_setup_inventory(self):
+        """Subscribe before the first snapshot to avoid a gap or a second scan."""
+        try:
+            stream = await self._open_events()
+        except (GritHubApiError, TimeoutError):
+            stream = None
+        try:
+            if stream is not None:
+                self.update_interval = None
+            await self.async_config_entry_first_refresh()
+            if stream is not None and not self.inventory_verified:
+                await stream.aclose()
+                stream = None
+                self.update_interval = timedelta(seconds=self._meter_interval)
+            self._streaming = stream is not None
+            self._event_task = asyncio.create_task(self._listen_events(stream))
+        except BaseException:
+            if stream is not None:
+                await stream.aclose()
+            raise
+
+    async def _listen_events(self, stream):
+        delay = 5
+        while self._reconciliation_enabled:
+            try:
+                if stream is None:
+                    await asyncio.sleep(delay)
+                    delay = min(delay * 2, 300)
+                    stream = await self._open_events()
+                async with aclosing(stream):
+                    if not self._streaming:
+                        # A new snapshot also covers gaps beyond the Hub replay buffer.
+                        self.update_interval = None
+                        await self.async_refresh()
+                        if not self.last_update_success or not self.inventory_verified:
+                            raise GritHubApiError("Hub event inventory unavailable")
+                        self._streaming = True
+                        self.monitor_tools()
+                    async for event, payload in stream:
+                        if event == "keepAlive":
+                            delay = 5
+                            self.monitor_tools()
+                            # Offline readers can legitimately have no detail state.
+                            errors = self.data.get("errors", {})
+                            if not self.last_update_success or not self.inventory_verified or (
+                                errors.keys() - {"collector_state", "rfid_state"}
+                            ):
+                                await self.async_request_refresh()
+                        else:
+                            await self._handle_event(event, payload)
+            except asyncio.CancelledError:
+                raise
+            except (GritHubApiError, TimeoutError):
+                _LOGGER.debug("Hub events unavailable, using configured scan interval")
+            except Exception:
+                _LOGGER.warning("Hub event processing interrupted, restoring polling")
+            stream = None
+            if not self._reconciliation_enabled:
+                return
+            if self.update_interval is None:
+                self._streaming = False
+                self.update_interval = timedelta(seconds=self._meter_interval)
+                await self.async_refresh()
+
+    async def _handle_event(self, event, payload):
+        """Use SSE for Hub data only. Never manufacture an MQTT observation."""
+        from .api import power_readings, sanitize_device_data
+
+        devices = self.data["devices"]
+        if not self.inventory_verified:
+            return
+        if event == "device_connectivity":
+            if not isinstance(payload, list):
+                return
+            changed = False
+            refresh = False
+            for item in payload:
+                if not isinstance(item, dict) or type(item.get("onlineStatus")) is not bool:
+                    continue
+                kind, key = item.get("type"), _telemetry_identifier(item)
+                if not key or kind not in (*DEVICE_TYPES, "outlet"):
+                    continue
+                for row in devices.get(kind, []):
+                    if _telemetry_identifier(row) != key or row.get("onlineStatus") is item["onlineStatus"]:
+                        continue
+                    # Membership affects GRITLock. Confirm changes through
+                    # inventory so stale participants are retired normally.
+                    if kind == "trigger" and row.get("gritLockEnabled") is True:
+                        refresh = True
+                        continue
+                    if kind == "rfid":
+                        if item["onlineStatus"]:
+                            self._schedule_rfid_event_refresh(key)
+                        else:
+                            row["onlineStatus"] = row[RFID_ONLINE_KEY] = False
+                            changed = True
+                        continue
+                    if kind == "collector":
+                        if item["onlineStatus"] and self.collector_online(key) is False:
+                            refresh = True
+                        elif not item["onlineStatus"]:
+                            row[COLLECTOR_ONLINE_KEY] = False
+                            changed = True
+                        continue
+                    row["onlineStatus"] = item["onlineStatus"]
+                    if not item["onlineStatus"]:
+                        self.display_snapshots.pop((kind, key), None)
+                    changed = True
+            if changed:
+                self.async_update_listeners()
+            if refresh:
+                await self.async_request_refresh()
+            return
+        if not isinstance(payload, dict):
+            return
+        if event == "metric":
+            if payload.get("type") != "power" or not isinstance(payload.get("value"), dict):
+                return
+            key = _normalize_identifier(payload.get("deviceId"))
+            if not key or not self.mqtt_connected:
+                return
+            row = next((r for r in devices.get("trigger", []) if _telemetry_identifier(r) == key), None)
+            if row and supports_current(row) and self.tool_running(row) is True:
+                reading = power_readings(payload["value"])
+                if "sensorCurrent" in reading:
+                    self.tool_currents[key] = reading
+                    self.async_update_listeners()
+            return
+        if event in {"device_insert", "device_delete"}:
+            # Reconcile the real collection before adding or retiring entities.
+            await self.async_request_refresh()
+            return
+        kind, key = payload.get("type"), _telemetry_identifier(payload)
+        raw = payload.get("data")
+        if event != "device_update" or not key or not isinstance(raw, dict):
+            return
+        if _telemetry_identifier(raw) != key:
+            return
+        if kind == "hub" and key == self._expected_mqtt_hub_id:
+            # Hub controls, including LED brightness, require a REST observation.
+            from .hub import sanitize_hub_data
+            fields = sanitize_hub_data(raw)
+            if any(self.hub_data.get(k) != v for k, v in fields.items()):
+                await self.async_request_refresh()
+            return
+        if kind not in (*DEVICE_TYPES, "outlet"):
+            return
+        row = next((r for r in devices.get(kind, []) if _telemetry_identifier(r) == key), None)
+        if row is None:
+            await self.async_request_refresh()
+            return
+        fields = sanitize_device_data(raw, device_type=kind)
+        # Only an inventory refresh can change the participant set. State
+        # confirmation remains on the existing MQTT and detail-read paths.
+        if kind == "trigger" and (
+            fields.get("gritLockEnabled", row.get("gritLockEnabled")) != row.get("gritLockEnabled")
+            or (row.get("gritLockEnabled") is True and "onlineStatus" in fields
+                and row.get("onlineStatus") != fields["onlineStatus"])
+        ):
+            await self.async_request_refresh()
+            return
+        for name in ("gritLockState", "locked", "open"):
+            fields.pop(name, None)
+        if kind not in SWITCH_DEVICE_TYPES:
+            fields.pop("state", None)
+        if fields.get("onlineStatus") is False:
+            self.display_snapshots.pop((kind, key), None)
+        if kind == "rfid" and type(raw.get("state")) is bool and raw["state"] != self.rfid_enabled(key):
+            self._schedule_rfid_event_refresh(key)
+        if kind == "collector" and type(raw.get("state")) is bool and raw["state"] != self.collector_state(key):
+            try:
+                generation, detail = await self._async_read_collector_detail(key)
+            except GritHubApiError:
+                return
+            self._apply_current_collector_detail(key, detail, generation)
+            return
+        if any(row.get(k) != v for k, v in fields.items()):
+            row.update(fields)
+            self.async_update_listeners()
+
     def tool_running(self, row):
         live = row.get(MQTT_STATE_KEY, {})
         if row.get("onlineStatus") is False or live.get("online") is False:
@@ -3384,11 +3583,17 @@ class GritHubCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 if (running is True or (running is None and key not in self._tool_snapshot)
                         or observed <= self._idle_checks.get(key, -1)):
                     active.add(key)
+        for key in self.tool_currents.keys() - active:
+            self.tool_currents.pop(key, None)
         for key in self._meters.keys() - active:
             self._idle_checks.pop(key, None)
             self._meters.pop(key).cancel()
             self.tool_currents.pop(key, None)
         for key in active - self._meters.keys():
+            # A healthy stream replaces repeated sample reads. Keep the
+            # initial sample and explicit Refresh All for missing reports.
+            if self._streaming and not refresh_idle and key in self.tool_currents:
+                continue
             self._meters[key] = asyncio.create_task(self._read_tool(key))
 
     async def _read_tool(self, key):
@@ -3397,6 +3602,7 @@ class GritHubCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             try:
                 async with self._meter_slots:
                     before = self.mqtt_receive_sequence
+                    previous = self.tool_currents.get(key)
                     running, value = await self.api.trigger_sample(key)
             except GritHubApiError:
                 running, value = None, {}
@@ -3417,8 +3623,13 @@ class GritHubCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             else:
                 self._tool_snapshot.setdefault(key, None)
             self._idle_checks.pop(key, None)
-            self.tool_currents[key] = value if observed <= before else {}
+            if self.tool_currents.get(key) is previous:
+                self.tool_currents[key] = value if observed <= before else {}
+            if self._streaming:
+                self._meters.pop(key, None)
             self.async_update_listeners()
+            if self._meters.get(key) is not asyncio.current_task():
+                return
             await asyncio.sleep(self._meter_interval)
 
     async def _read_daily_tools(self):

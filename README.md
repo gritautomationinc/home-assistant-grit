@@ -8,7 +8,13 @@ Bring GRIT Hub gates, RFiD readers, GRITLock, and connected equipment into Home 
 
 **[Install with HACS](#install-with-hacs) Â· [Supported entities](#what-you-get) Â· [Compatibility](docs/COMPATIBILITY.md) Â· [Troubleshooting](docs/TROUBLESHOOTING.md)**
 
-This source targets `v0.6.2`. See the [latest published release](https://github.com/gritautomationinc/home-assistant-grit/releases/latest) for release notes. This project remains a HACS Custom Repository. It is not listed in the default HACS catalogue.
+This source targets `v0.7.0`. See the [latest published release](https://github.com/gritautomationinc/home-assistant-grit/releases/latest) for release notes. This project remains a HACS Custom Repository. It is not listed in the default HACS catalogue.
+
+The integration listens for Hub events over SSE and device reports over MQTT.
+While SSE is connected, it skips scheduled inventory scans and repeated tool
+current requests. If the stream drops, the configured scan interval controls
+fallback polling until the connection recovers. **Refresh All** is still available.
+No additional credentials are needed.
 
 ## Install with HACS
 
@@ -51,7 +57,7 @@ For an online Trigger with GRITLock enabled, **Individual GRITLock** controls ju
 
 ### Tool activity and daily energy
 
-- Use **Running** to start an automation when a tool turns on. The integration checks missing wired tool state at startup and samples current while the tool is running. If a start report was missed, use **Refresh All** to check the tool again. Short runs can end between readings.
+- Use **Running** to start an automation when a tool turns on. The integration checks missing wired tool state at startup and receives current readings through the Hub event stream while the tool is running. If a start report was missed, use **Refresh All** to check the tool again. Short runs can end between readings.
 - The **Current** attributes include average, minimum and maximum amps, apparent power (VA), interval duration (`powerTimeDuration` in milliseconds) and interval apparent energy (`voltAmpHours` in VAh) when reported.
 - **Runtime today** (hours) and **Estimated energy today** (kWh) use the Hubâ€™s tool report and time zone. Home Assistant requests one report for all metered tools about every 15 minutes and on **Refresh All**. Values can reflect the previous day until the next refresh. The Hub account needs Reports permission. Missing tools, unsupported reports and denied requests leave values unknown.
 - The Hub estimates energy from recorded current, duration, configured voltage and phase. Actual consumption depends on power factor. The daily estimate is excluded from the Energy Dashboard.

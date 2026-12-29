@@ -28,7 +28,7 @@
         "title": "MQTT settings",
         "description": "On your GRIT Hub, open Admin > Remote Access > MQTT Connections. Copy the read-only login shown there. Older Hubs may only offer a shared login. You do not need to create a broker account.",
         "data": {
-          "scan_interval": "REST scan interval (seconds)",
+          "scan_interval": "Fallback REST scan interval (seconds)",
           "mqtt_host": "MQTT broker hostname",
           "mqtt_port": "MQTT broker port",
           "mqtt_hub_id": "MQTT topic hub ID",
@@ -62,7 +62,7 @@
           "base_url": "GRIT API base URL",
           "token": "New GRIT API bearer token",
           "verify_ssl": "Verify GRIT API SSL certificate",
-          "scan_interval": "REST scan interval (seconds)",
+          "scan_interval": "Fallback REST scan interval (seconds)",
           "mqtt_host": "MQTT broker hostname",
           "mqtt_port": "MQTT broker port",
           "mqtt_hub_id": "MQTT topic hub ID",
@@ -110,7 +110,7 @@
       "init": {
         "title": "GRIT Hub options",
         "data": {
-          "scan_interval": "Scan interval seconds"
+          "scan_interval": "Fallback REST scan interval (seconds)"
         }
       }
     }

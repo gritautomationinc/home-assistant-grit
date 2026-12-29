@@ -507,7 +507,7 @@ async def async_setup_entry(
         ),
         expected_mqtt_hub_id=settings.hub_id,
     )
-    await coordinator.async_config_entry_first_refresh()
+    await coordinator.async_setup_inventory()
 
     runtime: GritHubRuntimeData
 
