@@ -652,6 +652,7 @@ class GritHubCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._meter_slots = asyncio.Semaphore(4)
         self._meters = {}
         self._idle_checks = {}
+        self._unresolved_power: set[str] = set()
         self.tool_currents = {}
         self._tool_snapshot = {}
         self._meter_interval = scan_interval
@@ -2445,6 +2446,7 @@ class GritHubCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._cancel_rfid_event_refreshes()
             self._reset_gritlock_mqtt_state()
             self._tool_snapshot.clear()
+            self._unresolved_power.clear()
             if self.data:
                 for trigger in self.data.get("devices", {}).get("trigger", []):
                     trigger.pop("gritLockState", None)
@@ -3403,6 +3405,12 @@ class GritHubCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     async for event, payload in stream:
                         if event == "keepAlive":
                             delay = 5
+                            # A power report cannot establish running state. Retry
+                            # failed seeds once per heartbeat for reporting tools.
+                            for key in self._unresolved_power:
+                                if self._tool_snapshot.get(key) is None:
+                                    self._tool_snapshot.pop(key, None)
+                            self._unresolved_power.clear()
                             self.monitor_tools()
                             # Offline readers can legitimately have no detail state.
                             errors = self.data.get("errors", {})
@@ -3423,8 +3431,17 @@ class GritHubCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 return
             if self.update_interval is None:
                 self._streaming = False
+                self._unresolved_power.clear()
                 self.update_interval = timedelta(seconds=self._meter_interval)
                 await self.async_refresh()
+
+    async def _read_event_collector(self, key):
+        """Only an individual detail response can restore collector state."""
+        try:
+            generation, detail = await self._async_read_collector_detail(key)
+        except GritHubApiError:
+            return
+        self._apply_current_collector_detail(key, detail, generation)
 
     async def _handle_event(self, event, payload):
         """Use SSE for Hub data only. Never manufacture an MQTT observation."""
@@ -3460,8 +3477,9 @@ class GritHubCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                             changed = True
                         continue
                     if kind == "collector":
-                        if item["onlineStatus"] and self.collector_online(key) is False:
-                            refresh = True
+                        if item["onlineStatus"] and self.collector_online(key) is not True:
+                            await self._read_event_collector(key)
+                            devices = self.data["devices"]
                         elif not item["onlineStatus"]:
                             row[COLLECTOR_ONLINE_KEY] = False
                             changed = True
@@ -3484,11 +3502,16 @@ class GritHubCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if not key or not self.mqtt_connected:
                 return
             row = next((r for r in devices.get("trigger", []) if _telemetry_identifier(r) == key), None)
-            if row and supports_current(row) and self.tool_running(row) is True:
+            if row and supports_current(row):
                 reading = power_readings(payload["value"])
-                if "sensorCurrent" in reading:
+                if "sensorCurrent" not in reading:
+                    return
+                running = self.tool_running(row)
+                if running is True:
                     self.tool_currents[key] = reading
                     self.async_update_listeners()
+                elif running is None:
+                    self._unresolved_power.add(key)
             return
         if event in {"device_insert", "device_delete"}:
             # Reconcile the real collection before adding or retiring entities.
@@ -3532,11 +3555,7 @@ class GritHubCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if kind == "rfid" and type(raw.get("state")) is bool and raw["state"] != self.rfid_enabled(key):
             self._schedule_rfid_event_refresh(key)
         if kind == "collector" and type(raw.get("state")) is bool and raw["state"] != self.collector_state(key):
-            try:
-                generation, detail = await self._async_read_collector_detail(key)
-            except GritHubApiError:
-                return
-            self._apply_current_collector_detail(key, detail, generation)
+            await self._read_event_collector(key)
             return
         if any(row.get(k) != v for k, v in fields.items()):
             row.update(fields)
@@ -3551,6 +3570,8 @@ class GritHubCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     def monitor_tools(self, *, refresh_idle=False):
         """Start one reader for each active tool and seed missing state once."""
+        if not self._reconciliation_enabled:
+            return
         if (self.mqtt_connected and (refresh_idle or time.monotonic() >= self._next_update_check)
                 and (self._update_task is None or self._update_task.done())):
             self._next_update_check = time.monotonic() + 3600

@@ -104,7 +104,10 @@ through Home Assistant's existing refresh debouncer. A missing state on an
 offline reader or collector does not trigger another full scan.
 
 Power events update running wired tools without changing their running state.
-Initial reads and Refresh All use the existing bounded REST readers. Neither
+Initial reads and Refresh All use the existing bounded REST readers. If a
+power report arrives for a tool whose running state is unknown, the next
+heartbeat retries that tool's detail read once. A returning collector with
+missing state gets an individual detail read. Neither
 a power sample nor a device event advances MQTT confirmation sequences.
 Commands, individual detail confirmation, historical reports and software
 update checks retain their existing REST paths.
