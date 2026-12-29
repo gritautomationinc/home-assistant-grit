@@ -758,7 +758,7 @@ class GritHubConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         return GritHubOptionsFlow(config_entry)
 
 
-class GritHubOptionsFlow(config_entries.OptionsFlow):
+class GritHubOptionsFlow(config_entries.OptionsFlowWithReload):
     """Configure polling options."""
 
     def __init__(self, config_entry) -> None:
@@ -778,7 +778,10 @@ class GritHubOptionsFlow(config_entries.OptionsFlow):
                     vol.Optional(
                         CONF_SCAN_INTERVAL,
                         default=self._config_entry.options.get(
-                            CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL
+                            CONF_SCAN_INTERVAL,
+                            self._config_entry.data.get(
+                                CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL
+                            ),
                         ),
                     ): vol.All(
                         int,
