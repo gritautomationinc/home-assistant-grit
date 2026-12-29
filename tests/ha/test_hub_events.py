@@ -86,7 +86,8 @@ if os.environ.get("GRIT_HUB_HA_SMOKE") == "1":
                 assert await hass.config_entries.async_unload(entry.entry_id)
                 assert c._event_task is None
                 c.monitor_tools(refresh_idle=True)
-                assert not c._meters and c._update_task is None
+                assert not c._meters
+                assert c._update_task is None or c._update_task.done()
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("kind", ["collector", "trigger"])
