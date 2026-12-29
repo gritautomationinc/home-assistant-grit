@@ -1296,6 +1296,18 @@ class ConfigFlowMqttTests(unittest.TestCase):
         self.assertEqual(flow.hass.config_entries.reload_calls, [])
         self.assertEqual(self.probe_calls, [])
 
+    def test_options_show_setup_interval_until_overridden(self):
+        key = FLOW_MODULE.CONF_SCAN_INTERVAL
+        for data, options, expected in (
+            ({key: 60}, {}, 60),
+            ({key: 60}, {key: 15}, 15),
+            ({}, {}, FLOW_MODULE.DEFAULT_SCAN_INTERVAL),
+        ):
+            entry = FakeEntry(data, options)
+            flow = FLOW_MODULE.GritHubOptionsFlow(entry)
+            form = _run_immediate(flow.async_step_init())
+            self.assertEqual(_schema_fields(form["data_schema"])[key][0].default, expected)
+
     def test_scan_interval_options_flow_remains_available(self):
         entry = self.existing_entry()
         flow = FLOW_MODULE.GritHubOptionsFlow(entry)
