@@ -3,7 +3,7 @@
 All notable project changes are recorded here. This project uses semantic
 versioning for public releases.
 
-## 0.7.0 (unreleased)
+## 0.7.0 — 2026-12-29
 
 - Receive device changes and tool current readings through the Hub event stream. Keep MQTT for live device reports and command confirmations.
 - Use the configured scan interval for fallback polling when the stream is unavailable. Refresh inventory after reconnecting.
