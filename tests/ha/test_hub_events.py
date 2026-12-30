@@ -143,7 +143,10 @@ if os.environ.get("GRIT_HUB_HA_SMOKE") == "1":
                 assert await hass.config_entries.async_unload(entry.entry_id)
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("case", ["collector", "reconnect", "rfid", "device_connectivity", "device_update", "refresh"])
+    @pytest.mark.parametrize("case", [
+        "collector", "reconnect", "rfid", "device_connectivity", "device_update", "refresh",
+        "missed_collector", "missed_rfid",
+    ])
     async def test_stream_recovery(hass, hub_server, case):
         from custom_components.grit_hub.api import GritHubApiError
         from custom_components.grit_hub.coordinator import MQTT_STATE_KEY
@@ -151,7 +154,8 @@ if os.environ.get("GRIT_HUB_HA_SMOKE") == "1":
         tick = asyncio.Event()
         processed = asyncio.Event()
 
-        reconnect = case == "reconnect"
+        missed = case.startswith("missed_")
+        reconnect = case == "reconnect" or missed
         dropped = asyncio.Event()
 
         async def stream(self):
@@ -200,24 +204,26 @@ if os.environ.get("GRIT_HUB_HA_SMOKE") == "1":
                     assert c.data["devices"]["gate"][0]["displayName"] == "New name"
                     return
                 if reconnect:
-                    case = "collector"
+                    case = case.removeprefix("missed_") if missed else "collector"
                 if case in ("collector", "rfid"):
                     key = case + "-one"
                     state = c.collector_state if case == "collector" else c.rfid_enabled
                     assert state(key) is False
+                    failures = (3 if reconnect else 1) - int(missed)
                     with patch.object(c.api, f"get_{case}_device", side_effect=[
-                        *[GritHubApiError("timeout") for _ in range(3 if reconnect else 1)],
+                        *[GritHubApiError("timeout") for _ in range(failures)],
                         {"id": key, "state": True, "onlineStatus": True, "stateChanging": False},
                     ]) as read:
-                        await c._handle_event("device_update", {
-                            "type": case, "id": key, "data": {"id": key, "state": True}})
-                        await asyncio.gather(*c._rfid_event_tasks.values())
-                        assert read.await_count == 1
+                        if not missed:
+                            await c._handle_event("device_update", {
+                                "type": case, "id": key, "data": {"id": key, "state": True}})
+                            await asyncio.gather(*c._rfid_event_tasks.values())
+                            assert read.await_count == 1
                         tick.set()
                         await asyncio.wait_for(processed.wait(), 10)
                         await asyncio.gather(*c._rfid_event_tasks.values())
                         assert state(key) is True
-                        assert read.await_count == (4 if reconnect else 2)
+                        assert read.await_count == failures + 1
                 else:
                     row = c.data["devices"]["trigger"][0]
                     row.setdefault(MQTT_STATE_KEY, {})["state"] = False

@@ -1196,6 +1196,14 @@ class GritHubCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         targets = targets[:_MAX_RFID_STATE_TARGETS]
         if not targets:
             return not incomplete and not truncated
+        # A stream gap can hide a change. Keep previously online targets
+        # pending through partial responses and the batch timeout.
+        self._pending_details.update(
+            ("rfid", _telemetry_identifier(row)) for row in collection
+            if isinstance(row, dict) and row.get(RFID_ONLINE_KEY) is True
+            and _telemetry_identifier(row) in targets
+        )
+
         async def read_one(device_id: str) -> bool:
             try:
                 generation, detail = await self._async_read_rfid_detail(
@@ -1210,6 +1218,7 @@ class GritHubCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 generation,
             )
             if applied:
+                self._pending_details.discard(("rfid", device_id))
                 self._satisfy_rfid_event_refresh(device_id)
             return applied
 
@@ -1616,6 +1625,14 @@ class GritHubCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if not targets:
             return not incomplete and not truncated
 
+        # A stream gap can hide a change. Keep previously online targets
+        # pending through partial responses and the batch timeout.
+        self._pending_details.update(
+            ("collector", _telemetry_identifier(row)) for row in collection
+            if isinstance(row, dict) and row.get(COLLECTOR_ONLINE_KEY) is True
+            and _telemetry_identifier(row) in targets
+        )
+
         async def read_one(device_id: str) -> bool:
             try:
                 generation, detail = await self._async_read_collector_detail(
@@ -1625,13 +1642,16 @@ class GritHubCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 raise
             except Exception:
                 return False
-            return self._apply_collector_detail(
+            applied = self._apply_collector_detail(
                 devices,
                 device_id,
                 detail,
                 generation,
                 self._mqtt_receive_sequence,
             )
+            if applied:
+                self._pending_details.discard(("collector", device_id))
+            return applied
 
         try:
             results = await asyncio.wait_for(
@@ -3414,7 +3434,9 @@ class GritHubCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                                     self._tool_snapshot.pop(key, None)
                             self._unresolved_power.clear()
                             self.monitor_tools()
-                            for kind, key in tuple(self._pending_details):
+                            async with self._inventory_lock:
+                                pending = tuple(self._pending_details)
+                            for kind, key in pending:
                                 rows = self.data["devices"].get(kind, [])
                                 if not any(_telemetry_identifier(r) == key for r in rows):
                                     self._pending_details.discard((kind, key))
@@ -3453,8 +3475,8 @@ class GritHubCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         except GritHubApiError:
             self._pending_details.add(("collector", key))
             return
-        self._pending_details.discard(("collector", key))
-        self._apply_current_collector_detail(key, detail, generation)
+        if self._apply_current_collector_detail(key, detail, generation):
+            self._pending_details.discard(("collector", key))
 
     def _event_offline(self, kind, key, row):
         self.display_snapshots.pop((kind, key), None)
