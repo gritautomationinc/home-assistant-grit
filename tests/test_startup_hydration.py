@@ -354,8 +354,102 @@ class StartupHydrationTests(unittest.IsolatedAsyncioTestCase):
             instance.handle_mqtt_message("hub-expected", "trigger", "two", "sts", {"gle": 1, "gls": 0})
             self.assertIsNone(instance.gritlock_state)
             self.assertIsNotNone(instance._gritlock_warning_timer)
+            handle = instance._startup_request_retry
+            callback = handle._callback
+            handle.cancel()
+            callback()
+            await self.wait_until_idle(instance)
             await asyncio.sleep(0.08)
         self.assertIn("GRITLock startup state hydration", logs.output[-1])
+
+    @staticmethod
+    def fire_timer(handle):
+        # Deterministically deliver a previously scheduled callback without wall-clock waits.
+        callback = handle._callback
+        handle.cancel()
+        callback()
+
+    async def test_latched_lock_retry_runs_despite_transient_known_state(self):
+        instance, api = self.coordinator({"trigger": [{"id": "one"}, {"id": "two"}]})
+        with (mock.patch.object(coordinator_module, "_GRITLOCK_STARTUP_WINDOW", 0),
+              mock.patch.object(coordinator_module, "_STARTUP_REQUEST_RETRY_DELAY", 60),
+              self.assertLogs(coordinator_module._LOGGER.name, "WARNING") as logs):
+            instance.set_mqtt_connected(True)
+            instance.start_state_reconciliation(startup=True)
+            await self.wait_until_idle(instance)
+            await self.wait_for_gritlock_startup(instance)
+            instance.handle_mqtt_message("hub-expected", "trigger", "one", "sts", {"gle": 1, "gls": 1})
+            self.assertIs(instance.gritlock_state, True)
+            self.fire_timer(instance._startup_request_retry)
+            await self.wait_until_idle(instance)
+            self.assertEqual(api.telemetry_calls.count(("trigger", "one")), 2)
+            self.assertEqual(api.telemetry_calls.count(("trigger", "two")), 2)
+            instance.handle_mqtt_message("hub-expected", "trigger", "two", "sts", {"gle": 1, "gls": 0})
+            self.assertIsNone(instance.gritlock_state)
+            self.fire_timer(instance._gritlock_warning_timer)
+        self.assertIn("GRITLock startup state hydration", logs.output[-1])
+
+    async def test_retry_queued_at_final_pass_is_not_discarded(self):
+        instance, api = self.coordinator({"trigger": [{"id": "t", "gritLockEnabled": True}]})
+        first_manual = asyncio.Event()
+        second_manual = asyncio.Event()
+        release_first = asyncio.Event()
+        release_second = asyncio.Event()
+        calls = 0
+        async def request(kind, key):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                first_manual.set()
+                await release_first.wait()
+            elif calls == 3:
+                second_manual.set()
+                await release_second.wait()
+            elif calls == 4:
+                instance.handle_mqtt_message("hub-expected", kind, key, "sts", {"gle": 1, "gls": 1})
+        api.request_device_telemetry = request
+        with (mock.patch.object(coordinator_module, "_GRITLOCK_STARTUP_WINDOW", 0),
+              mock.patch.object(coordinator_module, "_STARTUP_REQUEST_RETRY_DELAY", 60),
+              self.assertNoLogs(coordinator_module._LOGGER.name, "WARNING")):
+            instance.set_mqtt_connected(True)
+            instance.start_state_reconciliation(startup=True)
+            await self.wait_until_idle(instance)
+            await self.wait_for_gritlock_startup(instance)
+            instance.start_state_reconciliation()
+            await asyncio.wait_for(first_manual.wait(), 1)
+            self.assertFalse(instance.start_state_reconciliation())
+            release_first.set()
+            await asyncio.wait_for(second_manual.wait(), 1)
+            self.fire_timer(instance._startup_request_retry)
+            self.assertTrue(instance._startup_retry_inflight)
+            self.fire_timer(instance._gritlock_warning_timer)
+            self.assertTrue(instance._gritlock_warning_due)
+            release_second.set()
+            await self.wait_until_idle(instance)
+        self.assertEqual(calls, 4)
+        self.assertIs(instance.gritlock_state, True)
+        self.assertFalse(instance._startup_retry_inflight)
+        self.assertFalse(instance._gritlock_warning_due)
+
+    async def test_overdue_warning_waits_for_actual_retry_completion(self):
+        instance, api = self.coordinator({"trigger": [{"id": "t", "gritLockEnabled": True}]})
+        with (mock.patch.object(coordinator_module, "_GRITLOCK_STARTUP_WINDOW", 0),
+              mock.patch.object(coordinator_module, "_STARTUP_REQUEST_RETRY_DELAY", 60),
+              self.assertLogs(coordinator_module._LOGGER.name, "WARNING") as logs):
+            instance.set_mqtt_connected(True)
+            instance.start_state_reconciliation(startup=True)
+            await self.wait_until_idle(instance)
+            await self.wait_for_gritlock_startup(instance)
+            # Simulate overdue timer callbacks being dispatched without an event-loop yield.
+            self.fire_timer(instance._startup_request_retry)
+            self.fire_timer(instance._gritlock_warning_timer)
+            self.assertEqual(logs.output, [])
+            self.assertTrue(instance._startup_retry_inflight)
+            self.assertTrue(instance._gritlock_warning_due)
+            await self.wait_until_idle(instance)
+        self.assertEqual(api.telemetry_calls, [("trigger", "t")] * 2)
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn("GRITLock startup state hydration", logs.output[0])
 
     async def test_lock_warning_waits_for_late_recovery(self):
         devices = {"trigger": [{"id": "trigger-one", "gritLockEnabled": True}]}
@@ -379,6 +473,11 @@ class StartupHydrationTests(unittest.IsolatedAsyncioTestCase):
             instance.set_mqtt_connected(True)
             await self.wait_for_gritlock_startup(instance)
             self.assertEqual(logs.output, [])
+            handle = instance._startup_request_retry
+            callback = handle._callback
+            handle.cancel()
+            callback()
+            await self.wait_until_idle(instance)
             await asyncio.sleep(0.08)
         self.assertEqual(len(logs.output), 1)
         self.assertIn("GRITLock startup state hydration", logs.output[0])
@@ -1634,12 +1733,14 @@ class StartupHydrationTests(unittest.IsolatedAsyncioTestCase):
                 0.01,
             ),
             mock.patch.object(coordinator_module, "_STARTUP_LOCK_WARNING_GRACE", 0),
+            mock.patch.object(coordinator_module, "_STARTUP_REQUEST_RETRY_DELAY", 0),
             self.assertLogs(coordinator_module._LOGGER.name, "WARNING"),
         ):
             instance.set_mqtt_connected(True)
             self.assertTrue(instance.start_state_reconciliation())
             await self.wait_until_idle(instance)
             await self.wait_for_gritlock_startup(instance)
+            await self.wait_for_startup_retry(instance)
 
         entity = LOCK_MODULE.GritHubSystemLock(instance)
         self.assertIsNone(instance.gritlock_state)
