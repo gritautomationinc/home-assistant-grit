@@ -3,6 +3,11 @@
 All notable project changes are recorded here. This project uses semantic
 versioning for public releases.
 
+## 0.7.2 — 2026-12-30
+
+- Give GRIT time to finish starting after MQTT reconnects. Retry incomplete device and GRITLock startup readings once before logging warnings; persistent failures still warn.
+- Recover late gate and GRITLock readings without delaying Refresh All or changing command confirmation.
+
 ## 0.7.1 — 2026-12-29
 
 - Log a delayed gate state at debug level on the first check. Warn if the automatic retry still has no state, and log recovery once at info level.
