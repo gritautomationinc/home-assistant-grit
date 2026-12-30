@@ -131,7 +131,7 @@ class DocumentationTests(unittest.TestCase):
             ROOT / "docs/RELEASE_CHECKLIST_v0.1.2.md"
         ).read_text(encoding="utf-8")
 
-        self.assertEqual(manifest["version"], "0.7.0")
+        self.assertEqual(manifest["version"], "0.7.1")
         self.assertEqual(manifest["iot_class"], "local_push")
         self.assertEqual(manifest["requirements"], ["paho-mqtt>=2.1.0,<3"])
         self.assertIn(

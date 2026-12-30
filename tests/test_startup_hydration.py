@@ -82,6 +82,9 @@ class StartupHydrationTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(instance.start_state_reconciliation())
             await self.wait_until_idle(instance)
             await self.wait_for_gritlock_startup(instance)
+            instance._gate_retry.cancel()
+            instance._retry_missing_gates()
+            await self.wait_until_idle(instance)
 
         with (
             mock.patch.object(coordinator_module, "_RECONCILIATION_RESPONSE_TIMEOUT", 0),
@@ -90,7 +93,7 @@ class StartupHydrationTests(unittest.IsolatedAsyncioTestCase):
         ):
             await reconnect()
             await reconnect()
-            self.assertEqual(api.telemetry_calls.count(("gate", "gate-one")), 2)
+            self.assertEqual(api.telemetry_calls.count(("gate", "gate-one")), 4)
             self.assertEqual(api.telemetry_calls.count(("trigger", "trigger-one")), 2)
             first = "\n".join(logs.output)
             self.assertEqual(first.count("reconciliation was incomplete"), 1)
@@ -103,6 +106,50 @@ class StartupHydrationTests(unittest.IsolatedAsyncioTestCase):
             combined = "\n".join(logs.output)
             self.assertEqual(combined.count("reconciliation was incomplete"), 3)
             self.assertEqual(combined.count("GRITLock startup state hydration"), 2)
+
+    async def test_gate_warning_waits_for_retry_and_late_mqtt_logs_recovery_once(self):
+        instance, api = self.coordinator({"gate": [{"id": "private"}]})
+        instance.set_mqtt_connected(True)
+        with (
+            mock.patch.object(coordinator_module, "_RECONCILIATION_RESPONSE_TIMEOUT", 0),
+            self.assertLogs(coordinator_module._LOGGER.name, "DEBUG") as logs,
+        ):
+            instance.start_state_reconciliation()
+            await self.wait_until_idle(instance)
+            self.assertIn("DEBUG:", logs.output[-1])
+            self.assertIn("gate #1", logs.output[-1])
+            self.assertNotIn("WARNING:", str(logs.output))
+            instance._gate_retry.cancel()
+            instance._retry_missing_gates()
+            await self.wait_until_idle(instance)
+            self.assertIn("WARNING:", logs.output[-1])
+            self.assertIn("reconciliation was incomplete (gate #1)", logs.output[-1])
+            for _ in range(2):
+                instance.handle_mqtt_message("hub-expected", "gate", "private", "tel", {"open": False})
+        self.assertEqual(sum("INFO:" in line and "recovered (gate #1)" in line
+                             for line in logs.output), 1)
+        self.assertNotIn("private", str(logs.output))
+
+    async def test_gate_delay_does_not_hide_failed_requests(self):
+        instance, api = self.coordinator({
+            "gate": [{"id": "slow"}, {"id": "failed"}], "rfid": [{"id": "reader"}],
+        })
+        instance.set_mqtt_connected(True)
+        api.telemetry_errors.add(("rfid", "reader"))
+        async def snapshot(kind, key):
+            if key == "failed":
+                raise coordinator_module.GritHubApiError("private failure")
+            return {}
+        api.get_display_snapshot = snapshot
+        with (
+            mock.patch.object(coordinator_module, "_RECONCILIATION_RESPONSE_TIMEOUT", 0),
+            self.assertLogs(coordinator_module._LOGGER.name, "WARNING") as logs,
+        ):
+            instance.start_state_reconciliation()
+            await self.wait_until_idle(instance)
+        self.assertIn("gate #2, rfid #1", logs.output[-1])
+        self.assertNotIn("gate #1", str(logs.output))
+        self.assertNotIn("private", str(logs.output))
 
     async def test_reconnect_retries_only_missing_gate_until_display_recovers(self):
         instance, api = self.coordinator({
@@ -124,8 +171,11 @@ class StartupHydrationTests(unittest.IsolatedAsyncioTestCase):
             api.telemetry_calls.clear()
             api.get_display_snapshot = mock.AsyncMock(return_value={"open": True})
             instance._gate_retry.cancel()
-            instance._retry_missing_gates()
-            await self.wait_until_idle(instance)
+            with self.assertLogs(coordinator_module._LOGGER.name, "INFO") as logs:
+                instance._retry_missing_gates()
+                await self.wait_until_idle(instance)
+            self.assertIn("recovered (gate #2)", logs.output[-1])
+            self.assertNotIn("WARNING:", str(logs.output))
         self.assertEqual(api.telemetry_calls, [("gate", "two")])
         api.get_display_snapshot.assert_awaited_once_with("gate", "two")
         gate = COVER_MODULE.GritHubGateCover(instance, "gate", {"id": "two"})
@@ -474,7 +524,7 @@ class StartupHydrationTests(unittest.IsolatedAsyncioTestCase):
                 "_RECONCILIATION_RESPONSE_TIMEOUT",
                 0.01,
             ),
-            self.assertLogs(coordinator_module._LOGGER.name, "WARNING") as logs,
+            self.assertLogs(coordinator_module._LOGGER.name, "DEBUG") as logs,
         ):
             self.assertTrue(instance.start_state_reconciliation())
             await self.wait_until_idle(instance)
@@ -484,7 +534,8 @@ class StartupHydrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(first[coordinator_module.MQTT_STATE_KEY]["open"])
         self.assertNotIn(coordinator_module.MQTT_STATE_KEY, second)
         combined = "\n".join(logs.output)
-        self.assertEqual(combined.count("reconciliation was incomplete"), 1)
+        self.assertIn("DEBUG:", combined)
+        self.assertNotIn("WARNING:", combined)
         self.assertIn("gate #2", combined)
         self.assertNotIn("gate #1", combined)
         for private_detail in ("gate-one", "gate-two", "grit/", "100"):
@@ -1301,7 +1352,7 @@ class StartupHydrationTests(unittest.IsolatedAsyncioTestCase):
                 "_GRITLOCK_STARTUP_QUIET_TIME",
                 0.01,
             ),
-            self.assertLogs(coordinator_module._LOGGER.name, "WARNING"),
+            self.assertNoLogs(coordinator_module._LOGGER.name, "WARNING"),
         ):
             self.assertTrue(instance.start_state_reconciliation())
             await self.wait_until_idle(instance)
