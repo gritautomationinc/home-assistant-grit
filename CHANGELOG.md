@@ -3,7 +3,7 @@
 All notable project changes are recorded here. This project uses semantic
 versioning for public releases.
 
-## 0.7.1 (unreleased)
+## 0.7.1 — 2026-12-29
 
 - Log a delayed gate state at debug level on the first check. Warn if the automatic retry still has no state, and log recovery once at info level.
 - Keep immediate warnings for failed requests with missing state, inventory problems and reconciliation timeouts.
