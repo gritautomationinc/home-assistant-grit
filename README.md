@@ -6,6 +6,8 @@
 
 Bring GRIT Hub gates, RFiD readers, GRITLock, and connected equipment into Home Assistant.
 
+GRIT Automation, Inc. maintains and supports this integration.
+
 **[Install with HACS](#install-with-hacs) Â· [Supported entities](#what-you-get) Â· [Compatibility](docs/COMPATIBILITY.md) Â· [Troubleshooting](docs/TROUBLESHOOTING.md)**
 
 This source targets `v0.7.1`. See the [latest published release](https://github.com/gritautomationinc/home-assistant-grit/releases/latest) for release notes. This project remains a HACS Custom Repository. It is not listed in the default HACS catalogue.
@@ -166,12 +168,10 @@ Air-quality, pressure, and Temp/Humidity Sensor graphs start accumulating when H
 
 Configuration and backups may contain API and MQTT secrets. Share only redacted logs; do not post credentials, raw payloads, private addresses, or customer data. The integration does not expose raw REST or MQTT objects as entity attributes and does not provide a Home Assistant diagnostics download. See the [security policy](SECURITY.md) for vulnerability reporting.
 
-## Notice
+## Support
 
-This is a community-maintained, unofficial Home Assistant integration for GRIT Hub. It is published by GRIT Automation, Inc. as a convenience.
+Start with [Troubleshooting](docs/TROUBLESHOOTING.md). If you still need help, [open a GitHub issue](https://github.com/gritautomationinc/home-assistant-grit/issues/new) with your Home Assistant and integration versions, what you expected, and what happened.
 
-It is provided AS IS, without warranty of any kind. GRIT Automation, Inc. does not provide support for it and does not guarantee updates, fixes, compatibility with any Home Assistant or GRIT Hub version, or continued availability. Use at your own risk.
-
-Issues and pull requests are welcome, but may not be answered.
+Remove credentials and private information before posting. Report vulnerabilities privately through the [security policy](SECURITY.md).
 
 See the [MIT License](LICENSE) for the full warranty disclaimer.
