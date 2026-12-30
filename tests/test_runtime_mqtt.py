@@ -147,7 +147,7 @@ class FakeCoordinator:
         hub = self.data.get("hub")
         return hub if isinstance(hub, dict) else {}
 
-    async def async_config_entry_first_refresh(self) -> None:
+    async def async_setup_inventory(self) -> None:
         self.hass.scenario.events.append("rest_refresh")
         if self.hass.scenario.rest_error is not None:
             raise self.hass.scenario.rest_error

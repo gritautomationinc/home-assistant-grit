@@ -2543,12 +2543,14 @@ class CoordinatorReconciliationTests(unittest.IsolatedAsyncioTestCase):
                 raise AssertionError("fabricated GRITLock frame was rejected")
 
     async def settle_gritlock(self, instance, frames):
+        # Keep one simulated burst together even when the test runner pauses
+        # between frames. Shorten only the final wait.
+        self.emit_gritlock(instance, frames)
         with mock.patch.object(
             coordinator_module,
             "_GRITLOCK_SETTLE_TIME",
             0.001,
         ):
-            self.emit_gritlock(instance, frames)
             task = instance._gritlock_settle_task
             self.assertIsNotNone(task)
             await asyncio.wait_for(task, timeout=1)

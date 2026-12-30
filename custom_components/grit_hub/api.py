@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import math
 from typing import Any
 from urllib.parse import quote
@@ -24,6 +25,52 @@ class GritHubApiError(Exception):
 
 class GritHubValidationError(GritHubApiError):
     """Invalid caller input rejected before any HTTP request."""
+
+
+def power_readings(row: dict) -> dict[str, float]:
+    """Use the same units and bounds for REST and Hub power events."""
+    readings = {}
+    for field in ("sensorCurrent", "sensorAvgCurrent", "sensorMinCurrent",
+                  "sensorMaxCurrent", "voltAmps", "voltAmpHours", "powerTimeDuration"):
+        value = row.get(field)
+        limit = 86_400_000 if field == "powerTimeDuration" else 1_000_000
+        if type(value) in (int, float) and 0 <= value <= limit:
+            readings[field] = value
+    return readings
+
+
+async def _event_frames(content):
+    """Parse UTF-8 SSE frames without retaining unrelated Hub traffic."""
+    event = ""
+    data = bytearray()
+    pending = bytearray()
+    allowed = {"clientId", "keepAlive", "metric", "device_insert", "device_update",
+               "device_delete", "device_connectivity"}
+    async for chunk in content.iter_chunked(16384):
+        pending.extend(chunk)
+        lines = pending.split(b"\n")
+        pending = lines.pop()
+        if len(pending) > 1048576:
+            raise ValueError("Oversized event line")
+        for line in lines:
+            line = line.rstrip(b"\r")
+            if not line:
+                if event in allowed and data:
+                    if event in {"clientId", "keepAlive"}:
+                        yield event, None
+                    else:
+                        yield event, json.loads(data.decode("utf-8"))
+                event = ""
+                data.clear()
+                continue
+            field, _, value = line.partition(b":")
+            if field == b"event":
+                event = value.strip().decode("utf-8")
+            elif field == b"data":
+                if len(data) + len(value) > 1048576:
+                    raise ValueError("Oversized event")
+                data.extend(value.removeprefix(b" "))
+                data.append(10)
 
 
 class GritHubApiClient:
@@ -87,6 +134,22 @@ class GritHubApiClient:
             raise GritHubApiError(
                 f"{method.upper()} {endpoint} failed due to a client error"
             ) from err
+
+    async def events(self):
+        """Stream authenticated Hub events. A silent connection misses two heartbeats."""
+        try:
+            async with self.session.request(
+                "GET", f"{self.base_url}/api/sse/subscribe",
+                headers={**self.headers, "Accept": "text/event-stream"},
+                timeout=aiohttp.ClientTimeout(total=None, connect=10, sock_read=65),
+                allow_redirects=False,
+            ) as response:
+                if response.status != 200 or response.content_type != "text/event-stream":
+                    raise GritHubApiError("Hub event stream unavailable", http_status=response.status)
+                async for event, payload in _event_frames(response.content):
+                    yield event, payload
+        except (aiohttp.ClientError, TimeoutError, ValueError, RecursionError) as exc:
+            raise GritHubApiError("Hub event stream interrupted") from exc
 
     async def health_check(self) -> Any:
         """Prefer `/health-check`; fall back to `/` only on HTTP 404."""
@@ -185,14 +248,8 @@ class GritHubApiClient:
         if not isinstance(row, dict) or str(obj_id(row)) != key:
             return None, {}
         state = row.get("state")
-        readings = {}
-        for field in ("sensorCurrent", "sensorAvgCurrent", "sensorMinCurrent",
-                      "sensorMaxCurrent", "voltAmps", "voltAmpHours", "powerTimeDuration"):
-            value = row.get(field)
-            limit = 86_400_000 if field == "powerTimeDuration" else 1_000_000
-            if type(value) in (int, float) and 0 <= value <= limit:
-                readings[field] = value
-        return (state if type(state) is bool else None), readings
+        return (state if type(state) is bool else None), power_readings(row)
+
 
     async def set_trigger_lock(self, identifier: str, locked: bool) -> None:
         key = _normalize_path_component(identifier, label="Trigger identifier")

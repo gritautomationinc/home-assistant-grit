@@ -94,12 +94,14 @@ class GritlockPipelineTests(unittest.IsolatedAsyncioTestCase):
         instance,
         frames: tuple[tuple[str, int, int], ...],
     ) -> None:
+        # Keep one simulated burst together even when the test runner pauses
+        # between frames. Shorten only the final wait.
+        self.emit(instance, frames)
         with mock.patch.object(
             coordinator_module,
             "_GRITLOCK_SETTLE_TIME",
             0.001,
         ):
-            self.emit(instance, frames)
             task = instance._gritlock_settle_task
             self.assertIsNotNone(task)
             await asyncio.wait_for(task, timeout=1)

@@ -95,12 +95,30 @@ and payload bodies are not logged or retained.
 
 Platforms subscribe to the shared inventory. Each successful device list
 updates membership for that family. Failed lists retain prior membership.
-One reader per running wired Trigger uses the configured scan interval,
-with up to four concurrent reads. Stopping cancels that reader and discards
-any late response. Update status uses a separate hourly read so a slow
-release check does not delay inventory or MQTT processing.
+The integration opens the authenticated `/api/sse/subscribe` stream before
+taking its REST inventory snapshot. A Hub greeting enables push mode. Each
+entry owns one stream and closes it on unload. While connected, the coordinator
+has no periodic inventory timer. Device events update validated display fields.
+Additions, removals and GRITLock participation changes request fresh inventory
+through Home Assistant's existing refresh debouncer. A missing state on an
+offline reader or collector does not trigger another full scan.
 
-A normal poll defaults to 30 seconds. REST inventory remains bounded and the
+Power events update running wired tools without changing their running state.
+Initial reads and Refresh All use the existing bounded REST readers. If a
+power report arrives for a tool whose running state is unknown, the next
+heartbeat retries that tool's detail read once. A returning collector with
+missing state gets an individual detail read. Neither
+a power sample nor a device event advances MQTT confirmation sequences.
+Commands, individual detail confirmation, historical reports and software
+update checks retain their existing REST paths.
+
+If the stream is unavailable, the configured interval (default 30 seconds)
+controls inventory and running-tool polling. A silent connection times out
+after 65 seconds. Reconnect attempts back off from 5 seconds to 5 minutes.
+Each successful reconnection takes a fresh snapshot with the stream already
+open, including changes older than the Hub replay buffer.
+
+REST inventory remains bounded and the
 last valid sanitized data is preserved when a particular refresh fails. MQTT
 updates carry receive-sequence ordering so an older REST observation cannot
 silently replace authoritative newer live state. Background telemetry and
