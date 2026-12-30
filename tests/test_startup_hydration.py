@@ -89,6 +89,7 @@ class StartupHydrationTests(unittest.IsolatedAsyncioTestCase):
         with (
             mock.patch.object(coordinator_module, "_RECONCILIATION_RESPONSE_TIMEOUT", 0),
             mock.patch.object(coordinator_module, "_GRITLOCK_STARTUP_WINDOW", 0),
+            mock.patch.object(coordinator_module, "_STARTUP_LOCK_WARNING_GRACE", 0),
             self.assertLogs(coordinator_module._LOGGER.name, "WARNING") as logs,
         ):
             await reconnect()
@@ -150,6 +151,194 @@ class StartupHydrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("gate #2, rfid #1", logs.output[-1])
         self.assertNotIn("gate #1", str(logs.output))
         self.assertNotIn("private", str(logs.output))
+
+    async def wait_for_startup_retry(self, instance) -> None:
+        for _ in range(100):
+            await asyncio.sleep(0)
+            if instance._startup_request_retry is None:
+                await self.wait_until_idle(instance)
+                return
+        self.fail("startup retry timer did not fire")
+
+    async def test_broker_startup_retries_transient_request_failures(self):
+        devices = {"gate": [{"id": "one"}], "rfid": [{"id": "reader"}],
+                   "trigger": [{"id": "trigger"}],
+                   "airquality": [{"id": "air", "controlType": "inline"}]}
+        instance, api = self.coordinator(devices)
+        attempts = {}
+        async def request(kind, key):
+            target = (kind, key)
+            attempts[target] = attempts.get(target, 0) + 1
+            if attempts[target] == 1:
+                raise coordinator_module.GritHubApiError("not ready")
+            if kind == "gate":
+                instance.handle_mqtt_message("hub-expected", kind, key, "tel", {"open": False})
+        api.request_device_telemetry = request
+        api.get_display_snapshot = mock.AsyncMock(return_value={})
+        instance.set_mqtt_connected(True)
+        with (mock.patch.object(coordinator_module, "_STARTUP_REQUEST_RETRY_DELAY", 0),
+              mock.patch.object(coordinator_module, "_RECONCILIATION_RESPONSE_TIMEOUT", 0),
+              self.assertLogs(coordinator_module._LOGGER.name, "DEBUG") as logs):
+            instance.start_state_reconciliation(startup=True)
+            await self.wait_until_idle(instance)
+            await self.wait_for_startup_retry(instance)
+        self.assertEqual(attempts, {("gate", "one"): 2, ("rfid", "reader"): 2,
+                                    ("trigger", "trigger"): 2, ("airquality", "air"): 2})
+        self.assertNotIn("WARNING:", str(logs.output))
+        self.assertIsNone(instance._gate_retry)
+        self.assertEqual(instance._missing_gates, set())
+
+    async def test_broker_startup_warns_after_one_retry_if_failure_persists(self):
+        instance, api = self.coordinator({"rfid": [{"id": "private-reader"}]})
+        api.telemetry_errors.add(("rfid", "private-reader"))
+        instance.set_mqtt_connected(True)
+        with (mock.patch.object(coordinator_module, "_STARTUP_REQUEST_RETRY_DELAY", 0),
+              self.assertLogs(coordinator_module._LOGGER.name, "DEBUG") as logs):
+            instance.start_state_reconciliation(startup=True)
+            await self.wait_until_idle(instance)
+            await self.wait_for_startup_retry(instance)
+        self.assertEqual(api.telemetry_calls, [("rfid", "private-reader")] * 2)
+        self.assertEqual(sum("WARNING:" in line for line in logs.output), 1)
+        self.assertIn("rfid #1", logs.output[-1])
+        self.assertNotIn("private-reader", str(logs.output))
+
+    async def test_disconnect_cancels_broker_startup_retry(self):
+        instance, api = self.coordinator({"rfid": [{"id": "reader"}]})
+        api.telemetry_errors.add(("rfid", "reader"))
+        instance.set_mqtt_connected(True)
+        with (mock.patch.object(coordinator_module, "_STARTUP_REQUEST_RETRY_DELAY", 60),
+              self.assertLogs(coordinator_module._LOGGER.name, "DEBUG") as logs):
+            instance.start_state_reconciliation(startup=True)
+            for _ in range(100):
+                if any("startup reconciliation pending retry" in line for line in logs.output):
+                    break
+                await asyncio.sleep(0)
+            else:
+                self.fail("startup retry was not pending")
+            await self.wait_until_idle(instance)
+            self.assertIsNotNone(instance._startup_request_retry)
+            instance.set_mqtt_connected(False)
+            self.assertIsNone(instance._startup_request_retry)
+        self.assertEqual(api.telemetry_calls, [("rfid", "reader")])
+        self.assertNotIn("WARNING:", str(logs.output))
+
+    async def test_manual_refresh_not_blocked_by_startup_grace(self):
+        instance, api = self.coordinator({"rfid": [{"id": "reader"}]})
+        api.telemetry_errors.add(("rfid", "reader"))
+        instance.set_mqtt_connected(True)
+        with mock.patch.object(coordinator_module, "_STARTUP_REQUEST_RETRY_DELAY", 60):
+            instance.start_state_reconciliation(startup=True)
+            await self.wait_until_idle(instance)
+            self.assertIsNotNone(instance._startup_request_retry)
+            api.telemetry_errors.clear()
+            self.assertTrue(instance.start_state_reconciliation())
+            await self.wait_until_idle(instance)
+            self.assertFalse(instance._startup_retry_device_failed)
+        self.assertEqual(api.telemetry_calls, [("rfid", "reader")] * 2)
+
+    async def test_broker_startup_retries_pass_timeout(self):
+        instance, api = self.coordinator({"rfid": [{"id": "reader"}]})
+        attempts = 0
+        async def request(_kind, _key):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                await asyncio.Event().wait()
+        api.request_device_telemetry = request
+        instance.set_mqtt_connected(True)
+        with (mock.patch.object(coordinator_module, "_RECONCILIATION_PASS_TIMEOUT", 0.02),
+              mock.patch.object(coordinator_module, "_STARTUP_REQUEST_RETRY_DELAY", 0),
+              self.assertLogs(coordinator_module._LOGGER.name, "DEBUG") as logs):
+            instance.start_state_reconciliation(startup=True)
+            await self.wait_until_idle(instance)
+            await self.wait_for_startup_retry(instance)
+        self.assertEqual(attempts, 2)
+        self.assertNotIn("WARNING:", str(logs.output))
+
+    async def test_lock_only_startup_timeout_retries_status_not_command(self):
+        instance, api = self.coordinator({"trigger": [{"id": "trigger-one", "gritLockEnabled": True}]})
+        api.telemetry_hook = lambda kind, key: instance.handle_mqtt_message(
+            "hub-expected", kind, key, "sts", {"gle": 1, "gls": 1}
+        )
+        with (mock.patch.object(coordinator_module, "_GRITLOCK_STARTUP_WINDOW", 0),
+              mock.patch.object(coordinator_module, "_STARTUP_REQUEST_RETRY_DELAY", 0),
+              mock.patch.object(coordinator_module, "_STARTUP_LOCK_WARNING_GRACE", 0.05),
+              self.assertNoLogs(coordinator_module._LOGGER.name, "WARNING")):
+            instance.set_mqtt_connected(True)
+            await self.wait_for_gritlock_startup(instance)
+            await self.wait_for_startup_retry(instance)
+            self.assertIs(instance.gritlock_state, True)
+            await asyncio.sleep(0.08)
+        self.assertEqual(api.telemetry_calls, [("trigger", "trigger-one")])
+        self.assertIsNone(instance._gritlock_warning_timer)
+
+    async def test_pending_device_retry_and_lock_timeout_share_one_pass(self):
+        instance, api = self.coordinator({"rfid": [{"id": "reader"}],
+                                         "trigger": [{"id": "t", "gritLockEnabled": True}]})
+        api.telemetry_errors.add(("rfid", "reader"))
+        with (mock.patch.object(coordinator_module, "_GRITLOCK_STARTUP_WINDOW", 0),
+              mock.patch.object(coordinator_module, "_STARTUP_REQUEST_RETRY_DELAY", 60),
+              self.assertLogs(coordinator_module._LOGGER.name, "DEBUG") as logs):
+            instance.set_mqtt_connected(True)
+            instance.start_state_reconciliation(startup=True)
+            await self.wait_until_idle(instance)
+            await self.wait_for_gritlock_startup(instance)
+            self.assertTrue(instance._startup_retry_device_failed)
+            self.assertTrue(instance._startup_retry_lock_needed)
+            self.assertIsNotNone(instance._startup_request_retry)
+            api.telemetry_errors.clear()
+            api.telemetry_hook = lambda kind, key: instance.handle_mqtt_message(
+                "hub-expected", kind, key, "sts", {"gle": 1, "gls": 1}
+            ) if kind == "trigger" else None
+            # Invoke the scheduled callback deterministically; no physical/live call.
+            handle = instance._startup_request_retry
+            callback = handle._callback
+            handle.cancel()
+            callback()
+            await self.wait_until_idle(instance)
+        self.assertEqual(api.telemetry_calls.count(("rfid", "reader")), 2)
+        self.assertEqual(api.telemetry_calls.count(("trigger", "t")), 2)
+        self.assertIs(instance.gritlock_state, True)
+        self.assertNotIn("WARNING:", str(logs.output))
+
+    async def test_lock_warning_waits_for_late_recovery(self):
+        devices = {"trigger": [{"id": "trigger-one", "gritLockEnabled": True}]}
+        instance, _api = self.coordinator(devices)
+        with (mock.patch.object(coordinator_module, "_GRITLOCK_STARTUP_WINDOW", 0),
+              mock.patch.object(coordinator_module, "_STARTUP_LOCK_WARNING_GRACE", 0.05),
+              self.assertNoLogs(coordinator_module._LOGGER.name, "WARNING")):
+            instance.set_mqtt_connected(True)
+            await self.wait_for_gritlock_startup(instance)
+            self.assertIsNone(instance.gritlock_state)
+            instance.handle_mqtt_message("hub-expected", "trigger", "trigger-one", "sts", {"gle": 1, "gls": 1})
+            self.assertIs(instance.gritlock_state, True)
+            await asyncio.sleep(0.08)
+        self.assertIsNone(instance._gritlock_warning_timer)
+
+    async def test_lock_warning_eventually_reports_persistent_unknown(self):
+        instance, _api = self.coordinator({"trigger": [{"id": "trigger-one", "gritLockEnabled": True}]})
+        with (mock.patch.object(coordinator_module, "_GRITLOCK_STARTUP_WINDOW", 0),
+              mock.patch.object(coordinator_module, "_STARTUP_LOCK_WARNING_GRACE", 0.05),
+              self.assertLogs(coordinator_module._LOGGER.name, "WARNING") as logs):
+            instance.set_mqtt_connected(True)
+            await self.wait_for_gritlock_startup(instance)
+            self.assertEqual(logs.output, [])
+            await asyncio.sleep(0.08)
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn("GRITLock startup state hydration", logs.output[0])
+        self.assertIsNone(instance.gritlock_state)
+
+    async def test_lock_warning_cancelled_on_disconnect(self):
+        instance, _api = self.coordinator({"trigger": [{"id": "trigger-one", "gritLockEnabled": True}]})
+        with (mock.patch.object(coordinator_module, "_GRITLOCK_STARTUP_WINDOW", 0),
+              mock.patch.object(coordinator_module, "_STARTUP_LOCK_WARNING_GRACE", 0.05),
+              self.assertNoLogs(coordinator_module._LOGGER.name, "WARNING")):
+            instance.set_mqtt_connected(True)
+            await self.wait_for_gritlock_startup(instance)
+            self.assertIsNotNone(instance._gritlock_warning_timer)
+            instance.set_mqtt_connected(False)
+            await asyncio.sleep(0.08)
+        self.assertIsNone(instance._gritlock_warning_timer)
 
     async def test_reconnect_retries_only_missing_gate_until_display_recovers(self):
         instance, api = self.coordinator({
@@ -1388,6 +1577,7 @@ class StartupHydrationTests(unittest.IsolatedAsyncioTestCase):
                 "_GRITLOCK_STARTUP_WINDOW",
                 0.01,
             ),
+            mock.patch.object(coordinator_module, "_STARTUP_LOCK_WARNING_GRACE", 0),
             self.assertLogs(coordinator_module._LOGGER.name, "WARNING"),
         ):
             instance.set_mqtt_connected(True)

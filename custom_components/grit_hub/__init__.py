@@ -349,7 +349,7 @@ def _apply_mqtt_connection_state(
         runtime.presence_frames.clear()
     changed = runtime.coordinator.set_mqtt_connected(connected)
     if connected and changed:
-        runtime.coordinator.start_state_reconciliation()
+        runtime.coordinator.start_state_reconciliation(startup=True)
     ready_future = runtime.ready_future
     if ready_future is not None and not ready_future.done():
         ready_future.set_result(connected)

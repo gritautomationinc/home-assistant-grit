@@ -167,7 +167,7 @@ class FakeCoordinator:
         )
         return True
 
-    def start_state_reconciliation(self) -> bool:
+    def start_state_reconciliation(self, *, startup: bool = False) -> bool:
         self.reconciliation_starts += 1
         self.hass.scenario.events.append("reconciliation_start")
         return True
