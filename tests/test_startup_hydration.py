@@ -301,6 +301,94 @@ class StartupHydrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(calls, 4)
         self.assertFalse(instance._startup_retry_inflight)
 
+    async def test_gate_only_startup_retry_survives_final_manual_pass(self):
+        instance, api = self.coordinator({"gate": [{"id": "g"}]})
+        api.get_display_snapshot = mock.AsyncMock(return_value={})
+        first_manual, second_manual = asyncio.Event(), asyncio.Event()
+        release_first, release_second = asyncio.Event(), asyncio.Event()
+        calls = 0
+        async def request(_kind, _key):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                first_manual.set()
+                await release_first.wait()
+            elif calls == 3:
+                second_manual.set()
+                await release_second.wait()
+        api.request_device_telemetry = request
+        instance.set_mqtt_connected(True)
+        with (mock.patch.object(coordinator_module, "_RECONCILIATION_RESPONSE_TIMEOUT", 0),
+              mock.patch.object(coordinator_module, "_STARTUP_REQUEST_RETRY_DELAY", 60),
+              self.assertLogs(coordinator_module._LOGGER.name, "DEBUG") as logs):
+            instance.start_state_reconciliation(startup=True)
+            await self.wait_until_idle(instance)
+            instance.start_state_reconciliation()
+            await asyncio.wait_for(first_manual.wait(), 1)
+            instance.start_state_reconciliation()
+            release_first.set()
+            await asyncio.wait_for(second_manual.wait(), 1)
+            self.fire_timer(instance._startup_request_retry)
+            self.assertTrue(instance._reconcile_again_startup_retry)
+            release_second.set()
+            await self.wait_for_retry_completion(instance)
+        self.assertEqual(calls, 4)
+        self.assertEqual(sum("WARNING:" in x for x in logs.output), 1)
+        self.assertIn("gate #1", logs.output[-1])
+
+    async def test_gate_only_startup_retry_stays_targeted_when_idle(self):
+        instance, api = self.coordinator({"gate": [{"id": "known"}, {"id": "missing"}],
+                                         "rfid": [{"id": "r"}]})
+        api.get_display_snapshot = mock.AsyncMock(side_effect=lambda kind, key: {"open": True} if key == "known" else {})
+        instance.set_mqtt_connected(True)
+        with (mock.patch.object(coordinator_module, "_RECONCILIATION_RESPONSE_TIMEOUT", 0),
+              mock.patch.object(coordinator_module, "_STARTUP_REQUEST_RETRY_DELAY", 60),
+              self.assertLogs(coordinator_module._LOGGER.name, "DEBUG") as logs):
+            instance.start_state_reconciliation(startup=True)
+            await self.wait_until_idle(instance)
+            self.assertEqual(instance._missing_gates, {("gate", "missing")})
+            api.telemetry_calls.clear()
+            self.fire_timer(instance._startup_request_retry)
+            await self.wait_for_retry_completion(instance)
+        self.assertEqual(api.telemetry_calls, [("gate", "missing")])
+        self.assertIn("gate #2", logs.output[-1])
+
+    async def test_trailing_manual_preserves_latest_gate_diagnostic(self):
+        for recover in (False, True):
+            with self.subTest(recover=recover):
+                instance, api = self.coordinator({"gate": [{"id": "g"}], "rfid": [{"id": "r"}]})
+                entered, release = asyncio.Event(), asyncio.Event()
+                counts = {"gate": 0, "rfid": 0}
+                async def request(kind, key):
+                    counts[kind] += 1
+                    if kind == "rfid" and counts[kind] == 1:
+                        raise coordinator_module.GritHubApiError("not ready")
+                    if kind == "gate" and counts[kind] == 2:
+                        entered.set()
+                        await release.wait()
+                    if kind == "gate" and counts[kind] == 3 and recover:
+                        instance.handle_mqtt_message("hub-expected", kind, key, "tel", {"open": True})
+                api.request_device_telemetry = request
+                api.get_display_snapshot = mock.AsyncMock(return_value={})
+                instance.set_mqtt_connected(True)
+                with (mock.patch.object(coordinator_module, "_RECONCILIATION_RESPONSE_TIMEOUT", 0),
+                      mock.patch.object(coordinator_module, "_STARTUP_REQUEST_RETRY_DELAY", 60),
+                      self.assertLogs(coordinator_module._LOGGER.name, "DEBUG") as logs):
+                    instance.start_state_reconciliation(startup=True)
+                    await self.wait_until_idle(instance)
+                    self.fire_timer(instance._startup_request_retry)
+                    await asyncio.wait_for(entered.wait(), 1)
+                    instance.start_state_reconciliation()
+                    release.set()
+                    await self.wait_for_retry_completion(instance)
+                self.assertEqual(counts, {"gate": 3, "rfid": 3})
+                warnings = [x for x in logs.output if "WARNING:" in x]
+                if recover:
+                    self.assertEqual(warnings, [])
+                else:
+                    self.assertEqual(len(warnings), 1)
+                    self.assertIn("gate #1", warnings[0])
+
     async def test_manual_telemetry_runs_while_retry_collector_is_still_open(self):
         instance, api = self.coordinator({"trigger": [{"id": "t", "gritLockEnabled": True}]})
         with (mock.patch.object(coordinator_module, "_GRITLOCK_STARTUP_WINDOW", 0),

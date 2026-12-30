@@ -2626,7 +2626,10 @@ class GritHubCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     self._startup_retry_inflight = True
                     self.start_state_reconciliation(startup_retry=True)
                 elif self._missing_gates:
-                    self.start_state_reconciliation(retry_gates=True)
+                    # Keep the gate-only scope, but preserve the startup retry
+                    # identity if this request queues behind an ordinary pass.
+                    self._startup_retry_inflight = True
+                    self.start_state_reconciliation(retry_gates=True, startup_retry=True)
             self._emit_due_gritlock_startup_warning()
 
         self._startup_request_retry = asyncio.get_running_loop().call_later(
@@ -2779,6 +2782,7 @@ class GritHubCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         generation = self._mqtt_connection_generation
         incomplete = None
         lock_retry_task = None
+        warn_missing_gates = False
         try:
             for _ in range(_RECONCILIATION_MAX_PASSES):
                 if (
@@ -2791,9 +2795,14 @@ class GritHubCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 startup_retry |= self._reconcile_again_startup_retry
                 self._reconcile_again_startup = False
                 self._reconcile_again_startup_retry = False
-                if startup or startup_retry:
+                if startup or (retry_gates and self._reconcile_again):
+                    # A manual refresh queued before a gate-only pass starts
+                    # needs a full read, not just the missing gates.
                     retry_gates = False
                 self._reconcile_again = False
+                # If a manual pass trails the real startup retry, preserve its
+                # gate diagnostic eligibility while using the latest evidence.
+                warn_missing_gates |= startup_retry
                 lock_retry_task = None
                 if startup_retry and self._startup_retry_lock_hydration:
                     self._startup_retry_lock_hydration = False
@@ -2801,7 +2810,7 @@ class GritHubCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     # but must not supersede already-established lock authority.
                     lock_retry_task = self._begin_gritlock_startup_snapshot(retry=True)
                 incomplete = await self._async_request_device_telemetry(
-                    retry_gates, warn_missing_gates=startup_retry
+                    retry_gates, warn_missing_gates=warn_missing_gates
                 )
                 if (not self._mqtt_connected or not self._reconciliation_enabled
                         or self._mqtt_connection_generation != generation):
