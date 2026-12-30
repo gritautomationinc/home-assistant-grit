@@ -134,7 +134,11 @@ device command. Gates retain an exact response boundary for fresh `/sts` or
 waits, the overall pass, target count, and request concurrency are bounded.
 During repeated reconnects, the coordinator logs identical incomplete
 reconciliation and GRITLock startup warnings once per minute per entry.
-Changed reconciliation details appear immediately. Every reconnect still
+A missing gate state alone is logged at debug level on the first pass.
+Warn if it remains missing after an automatic retry. Failed requests with
+missing state, invalid inventory and whole-pass timeouts still warn on
+the first pass. Log each delayed gate's recovery once at info level using
+its inventory number. Every reconnect still
 starts the normal refresh. After a pass, retry only gates missing a usable
 open/closed state every 30 seconds. Skip offline gates until online again.
 A late live state or a validated online display snapshot ends that retry.

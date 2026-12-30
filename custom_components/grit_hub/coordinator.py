@@ -683,6 +683,7 @@ class GritHubCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._reconciliation_enabled = True
         self._gate_retry: asyncio.TimerHandle | None = None
         self._missing_gates: set[tuple[str, str]] = set()
+        self._pending_gate_logs: dict[tuple[str, str], str] = {}
         self._startup_warnings: dict[str, tuple[str, float]] = {}
         self._startup_hydration: _StartupHydration | None = None
         self._gritlock_startup_snapshot: (
@@ -2485,6 +2486,14 @@ class GritHubCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if not waiter.done():
                 waiter.set_result(None)
 
+    def _gate_state_received(self, key: str) -> None:
+        """Log only the first usable state after an incomplete pass."""
+        target = ("gate", key)
+        self._missing_gates.discard(target)
+        label = self._pending_gate_logs.pop(target, None)
+        if label:
+            _LOGGER.info("GRIT gate state recovered (%s)", label)
+
     def _retry_missing_gates(self) -> None:
         self._gate_retry = None
         if self._missing_gates:
@@ -2513,6 +2522,7 @@ class GritHubCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._gate_retry.cancel()
             self._gate_retry = None
         self._missing_gates.clear()
+        self._pending_gate_logs.clear()
         self._reconcile_again = False
         self._clear_startup_hydration()
         self._clear_gritlock_startup_snapshot()
@@ -2684,6 +2694,10 @@ class GritHubCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         truncated = len(targets) > _RECONCILIATION_MAX_TARGETS
         targets = targets[:_RECONCILIATION_MAX_TARGETS]
         gates = {target for target in targets if target[0] == "gate"}
+        self._pending_gate_logs = {
+            target: labels[target] for target in self._pending_gate_logs if target in gates
+        }
+        failed_requests = set()
         if retry_gates:
             self._missing_gates.intersection_update(gates)
             targets = [
@@ -2695,7 +2709,7 @@ class GritHubCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._missing_gates = gates
             for row in devices.get("gate", []):
                 if isinstance(row, dict) and isinstance(row.get(MQTT_STATE_KEY, {}).get("open"), bool):
-                    self._missing_gates.discard(("gate", _telemetry_identifier(row)))
+                    self._gate_state_received(_telemetry_identifier(row))
         response_targets = {
             target for target in targets if target[0] == "gate"
         }
@@ -2722,12 +2736,13 @@ class GritHubCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 async with semaphore:
                     snapshot = await self.api.get_display_snapshot(kind, key)
             except GritHubApiError:
+                failed_requests.add((kind, key))
                 return
             if (self._startup_hydration is session and self._mqtt_connected
                     and context == self._snapshot_context(self.data["devices"], kind, key)):
                 self.display_snapshots[kind, key] = snapshot
                 if kind == "gate" and isinstance(snapshot.get("open"), bool):
-                    self._missing_gates.discard((kind, key))
+                    self._gate_state_received(key)
                 self.async_update_listeners()
 
         async def request_one(
@@ -2754,6 +2769,7 @@ class GritHubCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             except asyncio.CancelledError:
                 raise
             except Exception:
+                failed_requests.add(target)
                 return False
             if device_type in {"rfid", "trigger", "airquality"}:
                 return True
@@ -2772,10 +2788,20 @@ class GritHubCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return "telemetry pass timed out"
         finally:
             self._clear_startup_hydration(session)
-        missing = [
-            labels[target] for target, ok in zip(targets, results)
-            if (target in self._missing_gates if target[0] == "gate" else not ok)
-        ]
+        missing = []
+        for target, ok in zip(targets, results):
+            if target[0] != "gate":
+                if not ok:
+                    missing.append(labels[target])
+                continue
+            if target not in self._missing_gates:
+                continue
+            label = labels[target]
+            self._pending_gate_logs[target] = label
+            if retry_gates or target in failed_requests:
+                missing.append(label)
+            else:
+                _LOGGER.debug("GRIT gate state pending retry (%s)", label)
         if truncated:
             missing.append("target limit reached")
         if inventory_incomplete:
@@ -4293,7 +4319,7 @@ class GritHubCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         next_state[_FIELD_OBSERVATIONS_KEY] = next_observations
 
         if device_type == "gate" and isinstance(updates.get("open"), bool):
-            self._missing_gates.discard(("gate", normalized_device_id))
+            self._gate_state_received(normalized_device_id)
         self._record_startup_hydration(
             device_type,
             normalized_device_id,

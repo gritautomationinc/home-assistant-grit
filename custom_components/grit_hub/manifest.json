@@ -10,6 +10,6 @@
   "iot_class": "local_push",
   "issue_tracker": "https://github.com/gritautomationinc/home-assistant-grit/issues",
   "requirements": ["paho-mqtt>=2.1.0,<3"],
-  "version": "0.7.0",
+  "version": "0.7.1",
   "zeroconf": ["_grit._tcp.local."]
 }
