@@ -3442,7 +3442,7 @@ class GritHubCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if self.update_interval is None:
                 self._streaming = False
                 self._unresolved_power.clear()
-                self._pending_details.clear()
+                # A reconnect snapshot can succeed while individual detail reads still fail.
                 self.update_interval = timedelta(seconds=self._meter_interval)
                 await self.async_refresh()
 
