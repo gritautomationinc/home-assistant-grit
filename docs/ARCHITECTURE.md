@@ -134,15 +134,20 @@ device command. Gates retain an exact response boundary for fresh `/sts` or
 waits, the overall pass, target count, and request concurrency are bounded.
 During repeated reconnects, the coordinator logs identical incomplete
 reconciliation and GRITLock startup warnings once per minute per entry.
-A missing gate state alone is logged at debug level on the first pass.
-Warn if it remains missing after an automatic retry. Failed requests with
-missing state, invalid inventory and whole-pass timeouts still warn on
-the first pass. Log each delayed gate's recovery once at info level using
-its inventory number. Every reconnect still
-starts the normal refresh. After a pass, retry only gates missing a usable
-open/closed state every 30 seconds. Skip offline gates until online again.
-A late live state or a validated online display snapshot ends that retry.
-Disconnect and unload cancel pending retries.
+An incomplete broker-startup refresh, missing gate state, or initial
+GRITLock hydration timeout schedules at most one passive startup retry per
+connection generation, 45 seconds after the first qualifying failure. A
+gate-only retry targets missing gates; other startup failures request a
+full refresh. Startup diagnostics are deferred until that retry has run
+(or recovery makes it unnecessary); persistent failures still warn.
+Refresh All remains available and coalesces with ongoing telemetry work
+without waiting for the passive lock observation window.
+Log each delayed gate's recovery once at info level using its inventory
+number. Every reconnect still starts the normal refresh. After the startup
+retry, ordinary retries target only gates missing a usable open/closed state
+every 30 seconds. Skip offline gates until online again. A late live state or
+a validated online display snapshot ends that retry. Disconnect and unload
+cancel pending retries.
 
 GRITLock collection opens synchronously with the ready MQTT connection, before
 the asynchronous refresh pass can send a request. Trigger refreshes are
@@ -237,10 +242,18 @@ participant may publish a labelled `rest_seed` observation. That seed is
 Hub-rest-derived display state only and cannot confirm a lock or unlock
 command. Device `/gl-d` and later device `/sts` evidence replace it.
 
-At startup or reconnect, the exact matching SUBACK opens one bounded
-connection-scoped status snapshot. Exact binary `gls` from trigger `/sts` or
-`/tel` may arrive before, during, or after a best-effort refresh request; only
-MQTT readiness and the current connection generation define the boundary.
+At startup or reconnect, the exact matching SUBACK opens an initial bounded
+connection-scoped status snapshot. If that five-second snapshot times out
+with known participants and no usable state, the single delayed startup
+retry may open a second passive collection window of at most 20 seconds,
+covering the bounded refresh pass and response wait. It cannot supersede
+existing lock evidence or live `/gl-d` authority. The incomplete hydration
+warning is deferred for 75 seconds after the initial timeout and until any
+queued retry has completed; one bounded 500 ms grace lets already-pending
+live consensus settle. Recovery suppresses the warning.
+Exact binary `gls` from trigger `/sts` or `/tel` may arrive before, during,
+or after a best-effort refresh request, within the active snapshot's current
+connection generation and receive-sequence boundary.
 `/tel` without `gls`, invalid values, pre-readiness observations, and prior-
 connection evidence are ignored. A nonempty complete REST
 `gritLockEnabled=true` set selects startup participants only when every member
@@ -248,8 +261,8 @@ is represented by current valid `gls`. If that metadata is empty, unusable, or
 not fully represented, the latest valid observations from at most 64 bounded
 unique known reporters form the startup fallback. Messages without `gls` do not
 enter or delay the snapshot. Every valid observation restarts one 250 ms quiet
-boundary; unanimous or disagreeing evidence then publishes before the five-
-second window expires. Startup consensus publishes through the same latest-
+boundary; unanimous or disagreeing evidence then publishes before the relevant
+window expires. Startup consensus publishes through the same latest-
 observation field as live `/gl-d`, but its
 `startup_status` source cannot confirm a command. After that window expires,
 later trigger `/sts` frames with strict `gls` may still publish
