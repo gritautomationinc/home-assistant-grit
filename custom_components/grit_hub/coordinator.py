@@ -686,6 +686,7 @@ class GritHubCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._reconciliation_task: asyncio.Task[None] | None = None
         self._reconcile_again = False
         self._reconcile_again_startup = False
+        self._reconcile_again_startup_retry = False
         self._reconciliation_enabled = True
         self._gate_retry: asyncio.TimerHandle | None = None
         self._missing_gates: set[tuple[str, str]] = set()
@@ -1927,8 +1928,6 @@ class GritHubCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         ):
             return False
 
-        if isinstance(state, bool):
-            self._cancel_gritlock_startup_warning()
         self._gritlock_state_observation = _GritlockStateObservation(
             state=state,
             connection_generation=connection_generation,
@@ -2547,7 +2546,13 @@ class GritHubCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 return False
             self._startup_retry_device_failed |= device_failed
             self._startup_retry_lock_needed |= lock_needed
+            if self._gate_retry:
+                self._gate_retry.cancel()
+                self._gate_retry = None
             return True
+        if self._gate_retry:
+            self._gate_retry.cancel()
+            self._gate_retry = None
         self._startup_retry_generation = generation
         self._startup_retry_device_failed = device_failed
         self._startup_retry_lock_needed = lock_needed
@@ -2561,8 +2566,11 @@ class GritHubCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             )
             self._startup_retry_device_failed = False
             self._startup_retry_lock_needed = False
-            if needed and self._reconciliation_enabled and self._mqtt_connected:
-                self.start_state_reconciliation()
+            if self._reconciliation_enabled and self._mqtt_connected:
+                if needed:
+                    self.start_state_reconciliation(startup_retry=True)
+                elif self._missing_gates:
+                    self.start_state_reconciliation(retry_gates=True)
 
         self._startup_request_retry = asyncio.get_running_loop().call_later(
             _STARTUP_REQUEST_RETRY_DELAY, retry
@@ -2575,7 +2583,8 @@ class GritHubCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self.start_state_reconciliation(retry_gates=True)
 
     def start_state_reconciliation(
-        self, *, retry_gates: bool = False, startup: bool = False
+        self, *, retry_gates: bool = False, startup: bool = False,
+        startup_retry: bool = False,
     ) -> bool:
         """Start or coalesce reconciliation; only broker startup gets a grace retry."""
         if not self._reconciliation_enabled or not self._mqtt_connected:
@@ -2584,15 +2593,22 @@ class GritHubCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if task is not None and not task.done():
             self._reconcile_again = True
             self._reconcile_again_startup |= startup
+            self._reconcile_again_startup_retry |= startup_retry
             return False
         if self._gate_retry:
             self._gate_retry.cancel()
             self._gate_retry = None
         self._reconcile_again = False
         self._reconcile_again_startup = False
-        self._reconciliation_task = asyncio.create_task(
-            self._async_reconciliation_loop(retry_gates, startup=startup)
+        self._reconcile_again_startup_retry = False
+        task = asyncio.create_task(
+            self._async_reconciliation_loop(
+                retry_gates, startup=startup, startup_retry=startup_retry
+            )
         )
+        self._reconciliation_task = task
+        # A task cancelled before its first instruction never executes finally.
+        task.add_done_callback(self._finish_reconciliation_task)
         return True
 
     def cancel_state_reconciliation(self) -> None:
@@ -2610,6 +2626,7 @@ class GritHubCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._cancel_gritlock_startup_warning()
         self._reconcile_again = False
         self._reconcile_again_startup = False
+        self._reconcile_again_startup_retry = False
         self._clear_startup_hydration()
         self._clear_gritlock_startup_snapshot()
         task = self._reconciliation_task
@@ -2673,9 +2690,10 @@ class GritHubCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._wake_mqtt_state_waiters()
 
     async def _async_reconciliation_loop(
-        self, retry_gates: bool, *, startup: bool = False
+        self, retry_gates: bool, *, startup: bool = False, startup_retry: bool = False
     ) -> None:
         current_task = asyncio.current_task()
+        generation = self._mqtt_connection_generation
         incomplete = None
         try:
             for _ in range(_RECONCILIATION_MAX_PASSES):
@@ -2684,19 +2702,31 @@ class GritHubCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     or not self._mqtt_connected
                 ):
                     break
+                # A request queued before this task starts is covered by this pass.
+                startup |= self._reconcile_again_startup
+                startup_retry |= self._reconcile_again_startup_retry
+                self._reconcile_again_startup = False
+                self._reconcile_again_startup_retry = False
+                if startup or startup_retry:
+                    retry_gates = False
                 self._reconcile_again = False
-                incomplete = await self._async_request_device_telemetry(retry_gates)
+                incomplete = await self._async_request_device_telemetry(
+                    retry_gates, warn_missing_gates=startup_retry
+                )
+                if (not self._mqtt_connected or not self._reconciliation_enabled
+                        or self._mqtt_connection_generation != generation):
+                    return
                 if not retry_gates and incomplete is None and self._startup_request_retry:
                     # A successful full refresh already retried the failed requests.
                     self._startup_retry_device_failed = False
                 if (
-                    startup and incomplete
-                    and self._schedule_startup_request_retry(device_failed=True)
+                    startup and (incomplete or self._missing_gates)
+                    and self._schedule_startup_request_retry(device_failed=bool(incomplete))
                 ):
                     _LOGGER.debug("GRIT startup reconciliation pending retry")
                     incomplete = None
-                startup = False  # A queued manual refresh never earns another grace retry.
                 retry_gates = False  # A queued manual refresh always covers all devices.
+                startup = startup_retry = False
                 if not self._reconcile_again:
                     break
             if incomplete:
@@ -2709,25 +2739,32 @@ class GritHubCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         except Exception:
             _LOGGER.warning("GRIT device state reconciliation failed")
         finally:
-            if self._reconciliation_task is current_task:
-                restart = (
-                    self._reconcile_again
-                    and self._reconciliation_enabled
-                    and self._mqtt_connected
-                )
-                restart_startup = self._reconcile_again_startup
-                self._reconciliation_task = None
-                self._reconcile_again = False
-                self._reconcile_again_startup = False
-                if restart:
-                    self.start_state_reconciliation(startup=restart_startup)
-                elif (
-                    self._missing_gates and self._mqtt_connected and self._reconciliation_enabled
-                    and not (self._startup_request_retry and self._startup_retry_device_failed)
-                ):
-                    self._gate_retry = asyncio.get_running_loop().call_later(
-                        _GATE_RETRY_INTERVAL, self._retry_missing_gates
-                    )
+            self._finish_reconciliation_task(current_task)
+
+    def _finish_reconciliation_task(self, task: asyncio.Task | None) -> None:
+        """Finalize only the owned task, including a pre-start cancellation."""
+        if self._reconciliation_task is not task:
+            return
+        restart = (
+            self._reconcile_again and self._reconciliation_enabled and self._mqtt_connected
+        )
+        restart_startup = self._reconcile_again_startup
+        restart_retry = self._reconcile_again_startup_retry
+        self._reconciliation_task = None
+        self._reconcile_again = False
+        self._reconcile_again_startup = False
+        self._reconcile_again_startup_retry = False
+        if restart:
+            self.start_state_reconciliation(
+                startup=restart_startup, startup_retry=restart_retry
+            )
+        elif (
+            self._missing_gates and self._mqtt_connected and self._reconciliation_enabled
+            and self._startup_request_retry is None
+        ):
+            self._gate_retry = asyncio.get_running_loop().call_later(
+                _GATE_RETRY_INTERVAL, self._retry_missing_gates
+            )
 
     @staticmethod
     def _snapshot_context(devices, kind, key):
@@ -2740,7 +2777,9 @@ class GritHubCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return None
         return (kind, row.get("controlType"))
 
-    async def _async_request_device_telemetry(self, retry_gates: bool) -> str | None:
+    async def _async_request_device_telemetry(
+        self, retry_gates: bool, *, warn_missing_gates: bool = False
+    ) -> str | None:
         """Return a redacted summary of missing startup data, if any."""
         data = self.data if isinstance(self.data, dict) else {}
         devices = data.get("devices")
@@ -2901,7 +2940,7 @@ class GritHubCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 continue
             label = labels[target]
             self._pending_gate_logs[target] = label
-            if retry_gates or target in failed_requests:
+            if retry_gates or warn_missing_gates or target in failed_requests:
                 missing.append(label)
             else:
                 _LOGGER.debug("GRIT gate state pending retry (%s)", label)
@@ -3493,7 +3532,6 @@ class GritHubCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if len(set(state_values)) != 1:
             return False
 
-        self._cancel_gritlock_startup_warning()
         self._gritlock_state_observation = _GritlockStateObservation(
             state=state_values[0],
             connection_generation=self._mqtt_connection_generation,

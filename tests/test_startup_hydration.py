@@ -82,8 +82,12 @@ class StartupHydrationTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(instance.start_state_reconciliation())
             await self.wait_until_idle(instance)
             await self.wait_for_gritlock_startup(instance)
-            instance._gate_retry.cancel()
-            instance._retry_missing_gates()
+            # Lock and missing gate share the startup retry instead of racing timers.
+            self.assertIsNone(instance._gate_retry)
+            handle = instance._startup_request_retry
+            callback = handle._callback
+            handle.cancel()
+            callback()
             await self.wait_until_idle(instance)
 
         with (
@@ -95,7 +99,7 @@ class StartupHydrationTests(unittest.IsolatedAsyncioTestCase):
             await reconnect()
             await reconnect()
             self.assertEqual(api.telemetry_calls.count(("gate", "gate-one")), 4)
-            self.assertEqual(api.telemetry_calls.count(("trigger", "trigger-one")), 2)
+            self.assertEqual(api.telemetry_calls.count(("trigger", "trigger-one")), 4)
             first = "\n".join(logs.output)
             self.assertEqual(first.count("reconciliation was incomplete"), 1)
             self.assertEqual(first.count("GRITLock startup state hydration"), 1)
@@ -300,6 +304,58 @@ class StartupHydrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(api.telemetry_calls.count(("trigger", "t")), 2)
         self.assertIs(instance.gritlock_state, True)
         self.assertNotIn("WARNING:", str(logs.output))
+
+    async def test_reconnect_before_previous_task_runs_starts_new_pass(self):
+        instance, api = self.coordinator({"rfid": [{"id": "reader"}]})
+        instance.set_mqtt_connected(True)
+        self.assertTrue(instance.start_state_reconciliation(startup=True))
+        old_task = instance._reconciliation_task
+        instance.set_mqtt_connected(False)
+        instance.set_mqtt_connected(True)
+        self.assertFalse(instance.start_state_reconciliation(startup=True))
+        api.telemetry_errors.add(("rfid", "reader"))
+        await asyncio.gather(old_task, return_exceptions=True)
+        await self.wait_until_idle(instance)
+        self.assertEqual(api.telemetry_calls, [("rfid", "reader")])
+        self.assertIsNotNone(instance._startup_request_retry)
+
+    async def test_gate_warning_cannot_race_pending_startup_retry(self):
+        instance, api = self.coordinator({"gate": [{"id": "g"}],
+                                         "trigger": [{"id": "t", "gritLockEnabled": True}]})
+        api.get_display_snapshot = mock.AsyncMock(return_value={})
+        with (mock.patch.object(coordinator_module, "_RECONCILIATION_RESPONSE_TIMEOUT", 0),
+              mock.patch.object(coordinator_module, "_GRITLOCK_STARTUP_WINDOW", 0),
+              mock.patch.object(coordinator_module, "_STARTUP_REQUEST_RETRY_DELAY", 60),
+              self.assertLogs(coordinator_module._LOGGER.name, "DEBUG") as logs):
+            instance.set_mqtt_connected(True)
+            instance.start_state_reconciliation(startup=True)
+            await self.wait_until_idle(instance)
+            await self.wait_for_gritlock_startup(instance)
+            self.assertIsNone(instance._gate_retry)
+            self.assertNotIn("WARNING:", str(logs.output))
+            handle = instance._startup_request_retry
+            callback = handle._callback
+            handle.cancel()
+            callback()
+            await self.wait_until_idle(instance)
+        self.assertIn("reconciliation was incomplete (gate #1)", logs.output[-1])
+        self.assertEqual(api.telemetry_calls.count(("gate", "g")), 2)
+
+    async def test_disagreement_after_partial_lock_recovery_still_warns(self):
+        devices = {"trigger": [{"id": "one"}, {"id": "two"}]}
+        instance, _api = self.coordinator(devices)
+        with (mock.patch.object(coordinator_module, "_GRITLOCK_STARTUP_WINDOW", 0),
+              mock.patch.object(coordinator_module, "_STARTUP_LOCK_WARNING_GRACE", 0.05),
+              self.assertLogs(coordinator_module._LOGGER.name, "WARNING") as logs):
+            instance.set_mqtt_connected(True)
+            await self.wait_for_gritlock_startup(instance)
+            instance.handle_mqtt_message("hub-expected", "trigger", "one", "sts", {"gle": 1, "gls": 1})
+            self.assertIs(instance.gritlock_state, True)
+            instance.handle_mqtt_message("hub-expected", "trigger", "two", "sts", {"gle": 1, "gls": 0})
+            self.assertIsNone(instance.gritlock_state)
+            self.assertIsNotNone(instance._gritlock_warning_timer)
+            await asyncio.sleep(0.08)
+        self.assertIn("GRITLock startup state hydration", logs.output[-1])
 
     async def test_lock_warning_waits_for_late_recovery(self):
         devices = {"trigger": [{"id": "trigger-one", "gritLockEnabled": True}]}
