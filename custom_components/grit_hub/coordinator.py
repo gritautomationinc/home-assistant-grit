@@ -1196,11 +1196,12 @@ class GritHubCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         targets = targets[:_MAX_RFID_STATE_TARGETS]
         if not targets:
             return not incomplete and not truncated
-        # A stream gap can hide a change. Keep previously online targets
-        # pending through partial responses and the batch timeout.
+        # The lock can display a saved state even if the reader omitted
+        # connectivity. Retry stale readings unless explicitly offline.
         self._pending_details.update(
             ("rfid", _telemetry_identifier(row)) for row in collection
-            if isinstance(row, dict) and row.get(RFID_ONLINE_KEY) is True
+            if isinstance(row, dict) and isinstance(row.get(RFID_ENABLED_KEY), bool)
+            and row.get(RFID_ONLINE_KEY) is not False
             and _telemetry_identifier(row) in targets
         )
 

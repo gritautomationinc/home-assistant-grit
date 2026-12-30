@@ -145,7 +145,7 @@ if os.environ.get("GRIT_HUB_HA_SMOKE") == "1":
     @pytest.mark.asyncio
     @pytest.mark.parametrize("case", [
         "collector", "reconnect", "rfid", "device_connectivity", "device_update", "refresh",
-        "missed_collector", "missed_rfid",
+        "missed_collector", "missed_rfid", "missed_rfid_no_status",
     ])
     async def test_stream_recovery(hass, hub_server, case):
         from custom_components.grit_hub.api import GritHubApiError
@@ -154,6 +154,10 @@ if os.environ.get("GRIT_HUB_HA_SMOKE") == "1":
         tick = asyncio.Event()
         processed = asyncio.Event()
 
+        reader = {"id": "rfid-one", "state": False, "onlineStatus": True}
+        if case == "missed_rfid_no_status":
+            reader.pop("onlineStatus")
+            case = "missed_rfid"
         missed = case.startswith("missed_")
         reconnect = case == "reconnect" or missed
         dropped = asyncio.Event()
@@ -176,8 +180,7 @@ if os.environ.get("GRIT_HUB_HA_SMOKE") == "1":
             patch.object(GritLiveMqtt, "start", _mqtt_start_smoke),
             patch.object(GritLiveMqtt, "stop", _mqtt_stop_smoke),
             patch.object(GritHubApiClient, "events", stream),
-            patch.object(GritHubApiClient, "get_rfid_device",
-                         return_value={"id": "rfid-one", "state": False, "onlineStatus": True}),
+            patch.object(GritHubApiClient, "get_rfid_device", return_value=reader),
         ):
             assert await hass.config_entries.async_setup(entry.entry_id)
             c = entry.runtime_data.coordinator
