@@ -117,6 +117,7 @@ _MAX_CONFIRM_TIMEOUT = REST_DISCOVERY_TIMEOUT * 6
 _GRITLOCK_SETTLE_TIME = 0.25
 _MAX_GRITLOCK_OBSERVATIONS = 64
 _GRITLOCK_STARTUP_WINDOW = _RECONCILIATION_RESPONSE_TIMEOUT
+_GRITLOCK_STARTUP_RETRY_WINDOW = _RECONCILIATION_PASS_TIMEOUT + _GRITLOCK_STARTUP_WINDOW
 _STARTUP_WARNING_INTERVAL = 60.0
 _GATE_RETRY_INTERVAL = 30.0
 # Allow the Hub backend to finish starting after its broker reconnects.
@@ -698,6 +699,7 @@ class GritHubCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._startup_retry_generation: int | None = None
         self._startup_retry_device_failed = False
         self._startup_retry_lock_needed = False
+        self._startup_retry_lock_hydration = False
         self._startup_retry_inflight = False
         self._gritlock_warning_due = False
         self._gritlock_startup_snapshot: (
@@ -2225,8 +2227,16 @@ class GritHubCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             fallback_usable,
         )
 
-    def _begin_gritlock_startup_snapshot(self) -> None:
-        """Open one bounded collection window after MQTT readiness."""
+    def _begin_gritlock_startup_snapshot(
+        self, *, retry: bool = False
+    ) -> asyncio.Task[None] | None:
+        """Open a bounded passive window; a retry cannot replace existing evidence."""
+        if retry and (
+            self._gritlock_startup_snapshot is not None
+            or self._gritlock_state_observation is not None
+            or self._gritlock_live_burst is not None
+        ):
+            return None
         self._clear_gritlock_startup_snapshot()
         if not self._reconciliation_enabled or not self._mqtt_connected:
             return
@@ -2236,6 +2246,8 @@ class GritHubCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             fallback_candidates,
             fallback_usable,
         ) = self._gritlock_startup_participants()
+        if retry and not (rest_participants or fallback_candidates):
+            return None
         snapshot = _GritlockStartupSnapshot(
             connection_generation=self._mqtt_connection_generation,
             after_sequence=self._mqtt_receive_sequence,
@@ -2246,7 +2258,9 @@ class GritHubCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             observations={},
             updated=asyncio.Event(),
             deadline_monotonic=(
-                time.monotonic() + _GRITLOCK_STARTUP_WINDOW
+                time.monotonic() + (
+                    _GRITLOCK_STARTUP_RETRY_WINDOW if retry else _GRITLOCK_STARTUP_WINDOW
+                )
             ),
         )
         self._gritlock_startup_snapshot = snapshot
@@ -2255,8 +2269,9 @@ class GritHubCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         except RuntimeError:
             return
         self._gritlock_startup_task = asyncio.create_task(
-            self._async_collect_gritlock_startup(snapshot)
+            self._async_collect_gritlock_startup(snapshot, retry=retry)
         )
+        return self._gritlock_startup_task
 
     def _clear_gritlock_startup_snapshot(
         self,
@@ -2394,6 +2409,7 @@ class GritHubCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     async def _async_collect_gritlock_startup(
         self,
         snapshot: _GritlockStartupSnapshot,
+        *, retry: bool = False,
     ) -> None:
         """Quiet-settle fallback evidence or expire the bounded window."""
         active_task = asyncio.current_task()
@@ -2442,6 +2458,7 @@ class GritHubCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 self._gritlock_startup_task = None
             if (
                 timed_out
+                and not retry
                 and self._reconciliation_enabled
                 and self._mqtt_connected
                 and snapshot.connection_generation
@@ -2575,6 +2592,7 @@ class GritHubCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             # Once lock hydration timed out, always run the one latched passive retry.
             needed = self._startup_retry_device_failed or self._startup_retry_lock_needed
             self._startup_retry_device_failed = False
+            self._startup_retry_lock_hydration = self._startup_retry_lock_needed
             self._startup_retry_lock_needed = False
             if self._reconciliation_enabled and self._mqtt_connected:
                 if needed:
@@ -2635,6 +2653,7 @@ class GritHubCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._startup_request_retry = None
         self._startup_retry_device_failed = False
         self._startup_retry_lock_needed = False
+        self._startup_retry_lock_hydration = False
         self._startup_retry_inflight = False
         self._cancel_gritlock_startup_warning()
         self._reconcile_again = False
@@ -2708,6 +2727,7 @@ class GritHubCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         current_task = asyncio.current_task()
         generation = self._mqtt_connection_generation
         incomplete = None
+        lock_retry_task = None
         try:
             for _ in range(_RECONCILIATION_MAX_PASSES):
                 if (
@@ -2723,9 +2743,17 @@ class GritHubCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 if startup or startup_retry:
                     retry_gates = False
                 self._reconcile_again = False
+                lock_retry_task = None
+                if startup_retry and self._startup_retry_lock_hydration:
+                    self._startup_retry_lock_hydration = False
+                    # A valid late /tel is existing startup readback evidence,
+                    # but must not supersede already-established lock authority.
+                    lock_retry_task = self._begin_gritlock_startup_snapshot(retry=True)
                 incomplete = await self._async_request_device_telemetry(
                     retry_gates, warn_missing_gates=startup_retry
                 )
+                if lock_retry_task is not None:
+                    await asyncio.gather(lock_retry_task, return_exceptions=True)
                 if (not self._mqtt_connected or not self._reconciliation_enabled
                         or self._mqtt_connection_generation != generation):
                     return
@@ -2758,6 +2786,8 @@ class GritHubCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             raise
         except Exception:
             if startup_retry and self._mqtt_connection_generation == generation:
+                if lock_retry_task is not None:
+                    await asyncio.gather(lock_retry_task, return_exceptions=True)
                 self._startup_retry_inflight = False
                 self._emit_due_gritlock_startup_warning()
             _LOGGER.warning("GRIT device state reconciliation failed")
