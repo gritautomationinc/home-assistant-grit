@@ -348,6 +348,56 @@ class StartupHydrationTests(unittest.IsolatedAsyncioTestCase):
             self.assertIs(instance.gritlock_state, True)
             self.fire_timer(instance._gritlock_warning_timer)
 
+    async def test_due_startup_warning_waits_for_real_live_consensus_settlement(self):
+        instance, api = self.coordinator({"trigger": [{"id": "t", "gritLockEnabled": True}]})
+        with (mock.patch.object(coordinator_module, "_GRITLOCK_STARTUP_WINDOW", 0),
+              mock.patch.object(coordinator_module, "_STARTUP_REQUEST_RETRY_DELAY", 60),
+              self.assertNoLogs(coordinator_module._LOGGER.name, "WARNING")):
+            instance.set_mqtt_connected(True)
+            await self.wait_for_gritlock_startup(instance)
+            api.telemetry_hook = lambda kind, key: self.assertTrue(instance.handle_mqtt_message(
+                "hub-expected", kind, key, "gl-d", {"gle": 1, "gls": 1}
+            ))
+            self.fire_timer(instance._startup_request_retry)
+            self.fire_timer(instance._gritlock_warning_timer)
+            await self.wait_until_idle(instance)
+            self.assertIsNone(instance.gritlock_state)
+            self.assertTrue(instance._gritlock_warning_settle_waited)
+            self.assertTrue(instance._gritlock_warning_due)
+            # Wait for the actual existing live quiet-settle task, not a forced settle.
+            await asyncio.wait_for(asyncio.shield(instance._gritlock_settle_task), timeout=1)
+            self.assertEqual(instance.gritlock_evidence_source, coordinator_module._GRITLOCK_SOURCE_LIVE)
+            self.assertIs(instance.gritlock_state, True)
+            if instance._gritlock_warning_timer is not None:
+                self.fire_timer(instance._gritlock_warning_timer)
+        self.assertFalse(instance._gritlock_warning_due)
+
+    async def test_due_warning_after_incomplete_live_consensus_is_bounded(self):
+        instance, api = self.coordinator({"trigger": [
+            {"id": "one", "gritLockEnabled": True}, {"id": "two", "gritLockEnabled": True}
+        ]})
+        with (mock.patch.object(coordinator_module, "_GRITLOCK_STARTUP_WINDOW", 0),
+              mock.patch.object(coordinator_module, "_STARTUP_REQUEST_RETRY_DELAY", 60),
+              self.assertLogs(coordinator_module._LOGGER.name, "WARNING") as logs):
+            instance.set_mqtt_connected(True)
+            await self.wait_for_gritlock_startup(instance)
+            def request(kind, key):
+                if key == "one":
+                    instance.handle_mqtt_message("hub-expected", kind, key, "gl-d", {"gle": 1, "gls": 1})
+            api.telemetry_hook = request
+            self.fire_timer(instance._startup_request_retry)
+            self.fire_timer(instance._gritlock_warning_timer)
+            await self.wait_until_idle(instance)
+            self.assertEqual(logs.output, [])
+            self.assertTrue(instance._gritlock_warning_settle_waited)
+            # Simulate the bounded grace expiring even while live consensus is pending.
+            self.fire_timer(instance._gritlock_warning_timer)
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn("GRITLock startup state hydration", logs.output[0])
+        self.assertIsNone(instance.gritlock_state)
+        self.assertFalse(instance._gritlock_warning_due)
+        self.assertIsNone(instance._gritlock_warning_timer)
+
     async def test_pending_device_retry_and_lock_timeout_share_one_pass(self):
         instance, api = self.coordinator({"rfid": [{"id": "reader"}],
                                          "trigger": [{"id": "t", "gritLockEnabled": True}]})

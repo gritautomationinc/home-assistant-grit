@@ -119,6 +119,7 @@ _MAX_GRITLOCK_OBSERVATIONS = 64
 _GRITLOCK_STARTUP_WINDOW = _RECONCILIATION_RESPONSE_TIMEOUT
 _GRITLOCK_STARTUP_RETRY_WINDOW = _RECONCILIATION_PASS_TIMEOUT + _GRITLOCK_STARTUP_WINDOW
 _STARTUP_WARNING_INTERVAL = 60.0
+_STARTUP_LOCK_SETTLE_GRACE = 2 * _GRITLOCK_SETTLE_TIME
 _GATE_RETRY_INTERVAL = 30.0
 # Allow the Hub backend to finish starting after its broker reconnects.
 _STARTUP_REQUEST_RETRY_DELAY = 45.0
@@ -702,6 +703,7 @@ class GritHubCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._startup_retry_lock_hydration = False
         self._startup_retry_inflight = False
         self._gritlock_warning_due = False
+        self._gritlock_warning_settle_waited = False
         self._gritlock_startup_snapshot: (
             _GritlockStartupSnapshot | None
         ) = None
@@ -2474,6 +2476,7 @@ class GritHubCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._gritlock_warning_timer.cancel()
             self._gritlock_warning_timer = None
         self._gritlock_warning_due = False
+        self._gritlock_warning_settle_waited = False
 
     def _emit_due_gritlock_startup_warning(self) -> None:
         """Do not diagnose incomplete startup before the real retry finishes."""
@@ -2481,11 +2484,35 @@ class GritHubCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             not self._gritlock_warning_due
             or self._startup_request_retry is not None
             or self._startup_retry_inflight
+            or self._gritlock_warning_timer is not None
         ):
             return
+        if not self._reconciliation_enabled or not self._mqtt_connected or self.gritlock_state is not None:
+            self._gritlock_warning_due = False
+            return
+        live_settle = self._gritlock_settle_task
+        if (
+            live_settle is not None and not live_settle.done()
+            and not self._gritlock_warning_settle_waited
+        ):
+            # Live evidence can invalidate the passive collector before the live
+            # consensus settles. Give that existing task one bounded opportunity;
+            # do not restart the grace if further frames keep arriving.
+            self._gritlock_warning_settle_waited = True
+            generation = self._mqtt_connection_generation
+
+            def after_settle_grace() -> None:
+                if self._mqtt_connection_generation != generation:
+                    return
+                self._gritlock_warning_timer = None
+                self._emit_due_gritlock_startup_warning()
+
+            self._gritlock_warning_timer = asyncio.get_running_loop().call_later(
+                _STARTUP_LOCK_SETTLE_GRACE, after_settle_grace
+            )
+            return
         self._gritlock_warning_due = False
-        if self._reconciliation_enabled and self._mqtt_connected and self.gritlock_state is None:
-            self._warn_incomplete_startup("GRITLock startup state hydration was incomplete")
+        self._warn_incomplete_startup("GRITLock startup state hydration was incomplete")
 
     def _defer_gritlock_startup_warning(self, generation: int) -> None:
         """Give ordinary late status recovery a bounded diagnostic grace period."""
