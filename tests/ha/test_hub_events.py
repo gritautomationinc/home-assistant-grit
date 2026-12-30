@@ -141,3 +141,93 @@ if os.environ.get("GRIT_HUB_HA_SMOKE") == "1":
                 assert c.refresh_sequence == 1
             finally:
                 assert await hass.config_entries.async_unload(entry.entry_id)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("case", ["collector", "rfid", "device_connectivity", "device_update", "refresh"])
+    async def test_stream_recovery(hass, hub_server, case):
+        from custom_components.grit_hub.api import GritHubApiError
+        from custom_components.grit_hub.coordinator import MQTT_STATE_KEY
+
+        tick = asyncio.Event()
+        processed = asyncio.Event()
+
+        async def stream(self):
+            yield "clientId", None
+            await tick.wait()
+            yield "keepAlive", None
+            processed.set()
+            await asyncio.Event().wait()
+
+        entry = _entry(hass, hub_server)
+        rows = hub_server.app["collections"]
+        rows["trigger"] = [{"id": "tool-one", "triggerType": "AC", "state": False, "onlineStatus": True}]
+        rows["rfid"] = [{"id": "rfid-one"}]
+        with (
+            patch.object(GritLiveMqtt, "start", _mqtt_start_smoke),
+            patch.object(GritLiveMqtt, "stop", _mqtt_stop_smoke),
+            patch.object(GritHubApiClient, "events", stream),
+            patch.object(GritHubApiClient, "get_rfid_device",
+                         return_value={"id": "rfid-one", "state": False, "onlineStatus": True}),
+        ):
+            assert await hass.config_entries.async_setup(entry.entry_id)
+            c = entry.runtime_data.coordinator
+            try:
+                await hass.async_block_till_done()
+                if case == "refresh":
+                    entered, release = asyncio.Event(), asyncio.Event()
+                    original = c.api.get_collector_device
+
+                    async def delayed(key):
+                        entered.set()
+                        await release.wait()
+                        return await original(key)
+
+                    with patch.object(c.api, "get_collector_device", delayed):
+                        refresh = asyncio.create_task(c.async_refresh())
+                        await asyncio.wait_for(entered.wait(), 3)
+                        change = asyncio.create_task(c._handle_event("device_update", {
+                            "type": "gate", "id": "gate-one",
+                            "data": {"id": "gate-one", "displayName": "New name"}}))
+                        await asyncio.sleep(0)
+                        release.set()
+                        await asyncio.wait_for(asyncio.gather(refresh, change), 4)
+                    assert c.data["devices"]["gate"][0]["displayName"] == "New name"
+                    return
+                if case in ("collector", "rfid"):
+                    key = case + "-one"
+                    state = c.collector_state if case == "collector" else c.rfid_enabled
+                    assert state(key) is False
+                    with patch.object(c.api, f"get_{case}_device", side_effect=[
+                        GritHubApiError("timeout"),
+                        {"id": key, "state": True, "onlineStatus": True, "stateChanging": False},
+                    ]) as read:
+                        await c._handle_event("device_update", {
+                            "type": case, "id": key, "data": {"id": key, "state": True}})
+                        await asyncio.gather(*c._rfid_event_tasks.values())
+                        assert read.await_count == 1
+                        tick.set()
+                        await asyncio.wait_for(processed.wait(), 4)
+                        await asyncio.gather(*c._rfid_event_tasks.values())
+                        assert state(key) is True
+                        assert read.await_count == 2
+                else:
+                    row = c.data["devices"]["trigger"][0]
+                    row.setdefault(MQTT_STATE_KEY, {})["state"] = False
+
+                    async def connectivity(online):
+                        item = {"type": "trigger", "id": "tool-one", "onlineStatus": online}
+                        await c._handle_event(case, [item] if case == "device_connectivity"
+                                              else {**item, "data": item})
+
+                    await connectivity(False)
+                    await connectivity(True)
+                    await asyncio.gather(*c._meters.values())
+                    assert c.tool_running(row) is True
+                    await connectivity(False)
+                    row[MQTT_STATE_KEY]["state"] = False
+                    await connectivity(True)
+                    assert c.tool_running(row) is False
+                    assert not c._meters
+                assert c.refresh_sequence == 1
+            finally:
+                assert await hass.config_entries.async_unload(entry.entry_id)

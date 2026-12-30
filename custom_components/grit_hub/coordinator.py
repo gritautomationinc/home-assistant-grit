@@ -653,6 +653,8 @@ class GritHubCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._meters = {}
         self._idle_checks = {}
         self._unresolved_power: set[str] = set()
+        self._inventory_lock = asyncio.Lock()
+        self._pending_details: set[tuple[str, str]] = set()
         self.tool_currents = {}
         self._tool_snapshot = {}
         self._meter_interval = scan_interval
@@ -1115,11 +1117,11 @@ class GritHubCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         and self._reconciliation_enabled
                         and self._mqtt_connected
                     ):
-                        self._apply_current_rfid_detail(
-                            device_id, detail, generation
-                        )
+                        if self._apply_current_rfid_detail(device_id, detail, generation):
+                            self._pending_details.discard(("rfid", device_id))
                 except GritHubApiError:
-                    pass
+                    if self._streaming:
+                        self._pending_details.add(("rfid", device_id))
                 except asyncio.CancelledError:
                     raise
                 except Exception:
@@ -3412,6 +3414,14 @@ class GritHubCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                                     self._tool_snapshot.pop(key, None)
                             self._unresolved_power.clear()
                             self.monitor_tools()
+                            for kind, key in tuple(self._pending_details):
+                                rows = self.data["devices"].get(kind, [])
+                                if not any(_telemetry_identifier(r) == key for r in rows):
+                                    self._pending_details.discard((kind, key))
+                                elif kind == "rfid":
+                                    self._schedule_rfid_event_refresh(key)
+                                else:
+                                    await self._read_event_collector(key)
                             # Offline readers can legitimately have no detail state.
                             errors = self.data.get("errors", {})
                             if not self.last_update_success or not self.inventory_verified or (
@@ -3432,6 +3442,7 @@ class GritHubCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if self.update_interval is None:
                 self._streaming = False
                 self._unresolved_power.clear()
+                self._pending_details.clear()
                 self.update_interval = timedelta(seconds=self._meter_interval)
                 await self.async_refresh()
 
@@ -3440,16 +3451,29 @@ class GritHubCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         try:
             generation, detail = await self._async_read_collector_detail(key)
         except GritHubApiError:
+            self._pending_details.add(("collector", key))
             return
+        self._pending_details.discard(("collector", key))
         self._apply_current_collector_detail(key, detail, generation)
+
+    def _event_offline(self, kind, key, row):
+        self.display_snapshots.pop((kind, key), None)
+        self._pending_details.discard((kind, key))
+        if kind == "trigger":
+            row.pop("state", None)
+            row.get(MQTT_STATE_KEY, {}).pop("state", None)
+            self._tool_snapshot.pop(key, None)
 
     async def _handle_event(self, event, payload):
         """Use SSE for Hub data only. Never manufacture an MQTT observation."""
         from .api import power_readings, sanitize_device_data
 
-        devices = self.data["devices"]
-        if not self.inventory_verified:
-            return
+        # Let HA install any snapshot already being built before mutating rows.
+        # Release before handling the event, which may itself request a refresh.
+        async with self._inventory_lock:
+            if not self.inventory_verified:
+                return
+            devices = self.data["devices"]
         if event == "device_connectivity":
             if not isinstance(payload, list):
                 return
@@ -3469,6 +3493,8 @@ class GritHubCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     if kind == "trigger" and row.get("gritLockEnabled") is True:
                         refresh = True
                         continue
+                    if not item["onlineStatus"]:
+                        self._event_offline(kind, key, row)
                     if kind == "rfid":
                         if item["onlineStatus"]:
                             self._schedule_rfid_event_refresh(key)
@@ -3485,8 +3511,6 @@ class GritHubCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                             changed = True
                         continue
                     row["onlineStatus"] = item["onlineStatus"]
-                    if not item["onlineStatus"]:
-                        self.display_snapshots.pop((kind, key), None)
                     changed = True
             if changed:
                 self.async_update_listeners()
@@ -3550,8 +3574,8 @@ class GritHubCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             fields.pop(name, None)
         if kind not in SWITCH_DEVICE_TYPES:
             fields.pop("state", None)
-        if fields.get("onlineStatus") is False:
-            self.display_snapshots.pop((kind, key), None)
+        if fields.get("onlineStatus") is False and row.get("onlineStatus") is not False:
+            self._event_offline(kind, key, row)
         if kind == "rfid" and type(raw.get("state")) is bool and raw["state"] != self.rfid_enabled(key):
             self._schedule_rfid_event_refresh(key)
         if kind == "collector" and type(raw.get("state")) is bool and raw["state"] != self.collector_state(key):
@@ -3752,6 +3776,10 @@ class GritHubCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._schedule_update_poll()
 
     async def _async_update_data(self) -> dict[str, Any]:
+        async with self._inventory_lock:
+            return await self._read_inventory()
+
+    async def _read_inventory(self) -> dict[str, Any]:
         self._refresh_sequence += 1
         refresh_sequence = self._refresh_sequence
         reports_before_poll = self._mqtt_receive_sequence
