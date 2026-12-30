@@ -2,6 +2,7 @@
 
 | Integration | Verified GRIT Hub | Home Assistant |
 | --- | --- | --- |
+| `0.7.2` | Existing `v1.1.1222` interfaces; bounded startup retry validated in unit tests, field verification pending | `2026.11.1` CI smoke tests |
 | `0.7.1` | `v1.1.1222` read-only gate recovery logging with client-side delays | `2026.11.1` |
 | `0.7.0` | `v1.1.1222` live read-only SSE, inventory, MQTT and reconnect checks | `2026.11.1` |
 | `0.3.0` | `v1.1.1197` routes inspected for environmental and Presence features; live validation pending | `2026.11.1` smoke tested (minimum `2026.3.0` per `hacs.json`) |
