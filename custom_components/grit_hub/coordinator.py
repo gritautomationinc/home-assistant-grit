@@ -2634,6 +2634,30 @@ class GritHubCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         )
         return True
 
+    def _complete_startup_retry(
+        self, generation: int, lock_task: asyncio.Task[None] | None
+    ) -> None:
+        """Complete the diagnostic only after both passive readback paths finish."""
+        if (
+            not self._reconciliation_enabled or not self._mqtt_connected
+            or self._mqtt_connection_generation != generation
+        ):
+            return
+        if lock_task is not None and not lock_task.done():
+            # Keep passive lock hydration independently owned. An open observation
+            # window is not REST work and must not block a manual telemetry refresh.
+            def finished(task: asyncio.Task[None]) -> None:
+                if not task.cancelled():
+                    task.exception()  # Retrieve unexpected collector failures.
+                self._complete_startup_retry(generation, None)
+
+            lock_task.add_done_callback(finished)
+            return
+        if lock_task is not None and not lock_task.cancelled():
+            lock_task.exception()
+        self._startup_retry_inflight = False
+        self._emit_due_gritlock_startup_warning()
+
     def _retry_missing_gates(self) -> None:
         self._gate_retry = None
         if self._missing_gates:
@@ -2779,21 +2803,23 @@ class GritHubCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 incomplete = await self._async_request_device_telemetry(
                     retry_gates, warn_missing_gates=startup_retry
                 )
-                if lock_retry_task is not None:
-                    await asyncio.gather(lock_retry_task, return_exceptions=True)
                 if (not self._mqtt_connected or not self._reconciliation_enabled
                         or self._mqtt_connection_generation != generation):
                     return
                 if startup_retry:
-                    self._startup_retry_inflight = False
-                    self._emit_due_gritlock_startup_warning()
+                    self._complete_startup_retry(generation, lock_retry_task)
                 if not retry_gates and incomplete is None and self._startup_request_retry:
                     # A successful full refresh already retried the failed requests.
                     self._startup_retry_device_failed = False
-                if (
-                    startup and (incomplete or self._missing_gates)
-                    and self._schedule_startup_request_retry(device_failed=bool(incomplete))
+                if not startup_retry and (
+                    (startup and (incomplete or self._missing_gates)
+                     and self._schedule_startup_request_retry(device_failed=bool(incomplete)))
+                    or (incomplete and self._startup_request_retry is not None
+                        and self._schedule_startup_request_retry(device_failed=True))
+                    or (incomplete and self._reconcile_again_startup_retry)
                 ):
+                    # A manual pass runs promptly during startup grace, but a
+                    # failed diagnostic is not final before the pending retry.
                     _LOGGER.debug("GRIT startup reconciliation pending retry")
                     incomplete = None
                 retry_gates = False  # A queued manual refresh always covers all devices.
@@ -2812,11 +2838,8 @@ class GritHubCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         except asyncio.CancelledError:
             raise
         except Exception:
-            if startup_retry and self._mqtt_connection_generation == generation:
-                if lock_retry_task is not None:
-                    await asyncio.gather(lock_retry_task, return_exceptions=True)
-                self._startup_retry_inflight = False
-                self._emit_due_gritlock_startup_warning()
+            if startup_retry:
+                self._complete_startup_retry(generation, lock_retry_task)
             _LOGGER.warning("GRIT device state reconciliation failed")
         finally:
             self._finish_reconciliation_task(current_task)

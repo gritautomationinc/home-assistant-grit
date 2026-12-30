@@ -91,7 +91,7 @@ class StartupHydrationTests(unittest.IsolatedAsyncioTestCase):
             callback = handle._callback
             handle.cancel()
             callback()
-            await self.wait_until_idle(instance)
+            await self.wait_for_retry_completion(instance)
 
         with (
             mock.patch.object(coordinator_module, "_RECONCILIATION_RESPONSE_TIMEOUT", 0),
@@ -159,11 +159,18 @@ class StartupHydrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("gate #1", str(logs.output))
         self.assertNotIn("private", str(logs.output))
 
+    async def wait_for_retry_completion(self, instance) -> None:
+        await self.wait_until_idle(instance)
+        if instance._startup_retry_inflight:
+            await self.wait_for_gritlock_startup(instance)
+        # Allow the independent passive collector completion callback to run.
+        await asyncio.sleep(0)
+
     async def wait_for_startup_retry(self, instance) -> None:
         for _ in range(100):
             await asyncio.sleep(0)
             if instance._startup_request_retry is None:
-                await self.wait_until_idle(instance)
+                await self.wait_for_retry_completion(instance)
                 return
         self.fail("startup retry timer did not fire")
 
@@ -243,6 +250,78 @@ class StartupHydrationTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(instance._startup_retry_device_failed)
         self.assertEqual(api.telemetry_calls, [("rfid", "reader")] * 2)
 
+    async def test_manual_failure_during_startup_grace_defers_warning(self):
+        instance, api = self.coordinator({"rfid": [{"id": "r"}]})
+        api.telemetry_errors.add(("rfid", "r"))
+        instance.set_mqtt_connected(True)
+        with (mock.patch.object(coordinator_module, "_STARTUP_REQUEST_RETRY_DELAY", 60),
+              self.assertNoLogs(coordinator_module._LOGGER.name, "WARNING")):
+            instance.start_state_reconciliation(startup=True)
+            await self.wait_until_idle(instance)
+            self.assertTrue(instance.start_state_reconciliation())
+            await self.wait_until_idle(instance)
+            self.assertIsNotNone(instance._startup_request_retry)
+            self.assertTrue(instance._startup_retry_device_failed)
+            api.telemetry_errors.clear()
+            self.fire_timer(instance._startup_request_retry)
+            await self.wait_for_retry_completion(instance)
+        self.assertEqual(api.telemetry_calls, [("rfid", "r")] * 3)
+
+    async def test_queued_startup_retry_does_not_warn_before_real_retry(self):
+        instance, api = self.coordinator({"rfid": [{"id": "r"}]})
+        first_manual, second_manual = asyncio.Event(), asyncio.Event()
+        release_first, release_second = asyncio.Event(), asyncio.Event()
+        calls = 0
+        async def request(_kind, _key):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                first_manual.set()
+                await release_first.wait()
+            elif calls == 3:
+                second_manual.set()
+                await release_second.wait()
+            if calls <= 3:
+                raise coordinator_module.GritHubApiError("not ready")
+        api.request_device_telemetry = request
+        instance.set_mqtt_connected(True)
+        with (mock.patch.object(coordinator_module, "_STARTUP_REQUEST_RETRY_DELAY", 60),
+              self.assertNoLogs(coordinator_module._LOGGER.name, "WARNING")):
+            instance.start_state_reconciliation(startup=True)
+            await self.wait_until_idle(instance)
+            instance.start_state_reconciliation()
+            await asyncio.wait_for(first_manual.wait(), 1)
+            instance.start_state_reconciliation()
+            release_first.set()
+            await asyncio.wait_for(second_manual.wait(), 1)
+            self.fire_timer(instance._startup_request_retry)
+            self.assertTrue(instance._reconcile_again_startup_retry)
+            release_second.set()
+            await self.wait_for_retry_completion(instance)
+        self.assertEqual(calls, 4)
+        self.assertFalse(instance._startup_retry_inflight)
+
+    async def test_manual_telemetry_runs_while_retry_collector_is_still_open(self):
+        instance, api = self.coordinator({"trigger": [{"id": "t", "gritLockEnabled": True}]})
+        with (mock.patch.object(coordinator_module, "_GRITLOCK_STARTUP_WINDOW", 0),
+              mock.patch.object(coordinator_module, "_GRITLOCK_STARTUP_RETRY_WINDOW", 0.5),
+              mock.patch.object(coordinator_module, "_STARTUP_REQUEST_RETRY_DELAY", 60)):
+            instance.set_mqtt_connected(True)
+            instance.start_state_reconciliation(startup=True)
+            await self.wait_until_idle(instance)
+            await self.wait_for_gritlock_startup(instance)
+            self.fire_timer(instance._startup_request_retry)
+            await self.wait_until_idle(instance)
+            self.assertTrue(instance._startup_retry_inflight)
+            self.assertIsNotNone(instance._gritlock_startup_snapshot)
+            self.assertIsNone(instance._startup_hydration)
+            self.assertTrue(instance.start_state_reconciliation())
+            await self.wait_until_idle(instance)
+            self.assertEqual(api.telemetry_calls, [("trigger", "t")] * 3)
+            self.assertIsNotNone(instance._gritlock_startup_snapshot)
+            await self.wait_for_retry_completion(instance)
+            self.assertFalse(instance._startup_retry_inflight)
+
     async def test_broker_startup_retries_pass_timeout(self):
         instance, api = self.coordinator({"rfid": [{"id": "reader"}]})
         attempts = 0
@@ -294,7 +373,7 @@ class StartupHydrationTests(unittest.IsolatedAsyncioTestCase):
                 "hub-expected", kind, key, "tel", {"gle": 1,"gls": 1}
             ))
             self.fire_timer(instance._startup_request_retry)
-            await self.wait_until_idle(instance)
+            await self.wait_for_retry_completion(instance)
             self.assertIs(instance.gritlock_state, True)
             self.assertEqual(instance.gritlock_evidence_source, coordinator_module._GRITLOCK_SOURCE_STARTUP)
             self.assertFalse(await instance.async_wait_for_gritlock_state(
@@ -421,7 +500,7 @@ class StartupHydrationTests(unittest.IsolatedAsyncioTestCase):
             callback = handle._callback
             handle.cancel()
             callback()
-            await self.wait_until_idle(instance)
+            await self.wait_for_retry_completion(instance)
         self.assertEqual(api.telemetry_calls.count(("rfid", "reader")), 2)
         self.assertEqual(api.telemetry_calls.count(("trigger", "t")), 2)
         self.assertIs(instance.gritlock_state, True)
@@ -547,7 +626,7 @@ class StartupHydrationTests(unittest.IsolatedAsyncioTestCase):
             self.fire_timer(instance._gritlock_warning_timer)
             self.assertTrue(instance._gritlock_warning_due)
             release_second.set()
-            await self.wait_until_idle(instance)
+            await self.wait_for_retry_completion(instance)
         self.assertEqual(calls, 4)
         self.assertIs(instance.gritlock_state, True)
         self.assertFalse(instance._startup_retry_inflight)
@@ -568,7 +647,7 @@ class StartupHydrationTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(logs.output, [])
             self.assertTrue(instance._startup_retry_inflight)
             self.assertTrue(instance._gritlock_warning_due)
-            await self.wait_until_idle(instance)
+            await self.wait_for_retry_completion(instance)
         self.assertEqual(api.telemetry_calls, [("trigger", "t")] * 2)
         self.assertEqual(len(logs.output), 1)
         self.assertIn("GRITLock startup state hydration", logs.output[0])
@@ -599,7 +678,7 @@ class StartupHydrationTests(unittest.IsolatedAsyncioTestCase):
             callback = handle._callback
             handle.cancel()
             callback()
-            await self.wait_until_idle(instance)
+            await self.wait_for_retry_completion(instance)
             await asyncio.sleep(0.08)
         self.assertEqual(len(logs.output), 1)
         self.assertIn("GRITLock startup state hydration", logs.output[0])
