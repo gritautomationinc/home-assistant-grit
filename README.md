@@ -10,10 +10,10 @@ GRIT Automation, Inc. maintains and supports this integration.
 
 **[Install with HACS](#install-with-hacs) Â· [Supported entities](#what-you-get) Â· [Compatibility](docs/COMPATIBILITY.md) Â· [Troubleshooting](docs/TROUBLESHOOTING.md)**
 
-This source targets `v0.7.2`. See the [latest published release](https://github.com/gritautomationinc/home-assistant-grit/releases/latest) for release notes. This project remains a HACS Custom Repository. It is not listed in the default HACS catalogue.
+This source targets `v0.7.3`. See the [latest published release](https://github.com/gritautomationinc/home-assistant-grit/releases/latest) for release notes. This project remains a HACS Custom Repository. It is not listed in the default HACS catalogue.
 
 The integration listens for Hub events over SSE and device reports over MQTT.
-While SSE is connected, it skips scheduled inventory scans and repeated tool
+While SSE is connected, it skips scheduled inventory scans and routine tool
 current requests. If the stream drops, the configured scan interval controls
 fallback polling until the connection recovers. **Refresh All** is still available.
 No additional credentials are needed.
