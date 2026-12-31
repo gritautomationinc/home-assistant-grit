@@ -13,6 +13,73 @@ if os.environ.get("GRIT_HUB_HA_SMOKE") == "1":
     from custom_components.grit_hub.mqtt_live import GritLiveMqtt
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("case,expected", [
+        ("missing", "3.75"), ("repeat", "3.75"), ("stream", "7.25"),
+        ("stop", "0"), ("empty_retry", "0"),
+    ])
+    async def test_startup_current_reaches_sensor(hass, hub_server, case, expected):
+        from homeassistant.helpers import entity_registry
+        from test_setup_smoke import _HUB_ID
+
+        async def stream(self):
+            yield "clientId", None
+            await asyncio.Event().wait()
+
+        entry = _entry(hass, hub_server)
+        hub_server.app["collections"]["trigger"] = [
+            {"id": "tool-one", "triggerType": "CT", "state": False, "onlineStatus": True}
+        ]
+        with (
+            patch.object(GritLiveMqtt, "start", _mqtt_start_smoke),
+            patch.object(GritLiveMqtt, "stop", _mqtt_stop_smoke),
+            patch.object(GritHubApiClient, "events", stream),
+        ):
+            assert await hass.config_entries.async_setup(entry.entry_id)
+            c = entry.runtime_data.coordinator
+            try:
+                await hass.async_block_till_done()
+                assert c._streaming
+                current = entity_registry.async_get(hass).async_get_entity_id(
+                    "sensor", "grit_hub", f"grit_hub_{entry.entry_id}_trigger_tool-one_sensorCurrent"
+                )
+                assert hass.states.get(current).state == "0"
+                times = []
+                read = c.api.trigger_sample
+
+                def start():
+                    c.handle_mqtt_message(_HUB_ID, "trigger", "tool-one", "st", {"s": 1})
+
+                async def sample(key):
+                    times.append(asyncio.get_running_loop().time())
+                    if len(times) == 1:
+                        return False, {} if case == "missing" else {"sensorCurrent": 0}
+                    if case == "repeat":
+                        start()
+                    elif case == "stream":
+                        await c._handle_event("metric", {
+                            "type": "power", "deviceId": key, "value": {"sensorCurrent": 7.25},
+                        })
+                    elif case == "stop":
+                        c.handle_mqtt_message(_HUB_ID, "trigger", key, "st", {"s": 0})
+                    elif case == "empty_retry":
+                        return None, {}
+                    return await read(key)
+
+                with patch.object(c.api, "trigger_sample", side_effect=sample):
+                    start()
+                    task = c._meters["tool-one"]
+                    if case == "stop":
+                        with pytest.raises(asyncio.CancelledError):
+                            await asyncio.wait_for(task, 4)
+                    else:
+                        await asyncio.wait_for(task, 4)
+                    assert hass.states.get(current).state == expected
+                    assert len(times) == 2 and times[1] - times[0] >= 1.99
+                    assert not c._meters
+            finally:
+                assert await hass.config_entries.async_unload(entry.entry_id)
+
+    @pytest.mark.asyncio
     async def test_events_inventory_power_and_fallback(hass, hub_server):
         queue = asyncio.Queue()
         closed = asyncio.Event()

@@ -3953,13 +3953,14 @@ class GritHubCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 async with self._meter_slots:
                     before = self.mqtt_receive_sequence
                     previous = self.tool_currents.get(key)
-                    if retry_start and self._streaming:
-                        row = next((r for r in self.data["devices"]["trigger"]
-                                    if _telemetry_identifier(r) == key), None)
-                        if (row is None or self.tool_running(row) is not True
-                                or (previous or {}).get("sensorCurrent", 0) > 0):
-                            self._meters.pop(key, None)
-                            return
+                    row = next((r for r in self.data["devices"]["trigger"]
+                                if _telemetry_identifier(r) == key), None)
+                    was_running = row is not None and self.tool_running(row) is True
+                    if retry_start and self._streaming and (
+                        not was_running or (previous or {}).get("sensorCurrent", 0) > 0
+                    ):
+                        self._meters.pop(key, None)
+                        return
                     running, value = await self.api.trigger_sample(key)
             except GritHubApiError:
                 running, value = None, {}
@@ -3979,8 +3980,14 @@ class GritHubCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             else:
                 self._tool_snapshot.setdefault(key, None)
             self._idle_checks.pop(key, None)
+            # A repeated running report doesn't invalidate current for the same
+            # run. A stop cancels this reader, and a newer stream reading wins.
+            same_run = was_running and self.tool_running(row) is True
             if self.tool_currents.get(key) is previous:
-                self.tool_currents[key] = value if observed <= before else {}
+                if observed > before and not same_run:
+                    self.tool_currents[key] = {}
+                elif not retry_start or "sensorCurrent" in value:
+                    self.tool_currents[key] = value
             retry_start = (
                 first_sample and self._streaming and self.tool_running(row) is True
                 and not self.tool_currents.get(key, {}).get("sensorCurrent")
