@@ -337,6 +337,45 @@ class GritlockPipelineTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(instance._idle_checks)
         await instance.async_stop_state_reconciliation()
 
+    async def test_stream_retries_only_missing_startup_current_once(self):
+        devices = coordinator_tests._device_map()
+        samples = {
+            "empty": [{}, {"sensorCurrent": 4}],
+            "zero": [{"sensorCurrent": 0}, {"sensorCurrent": 5}],
+            "stillzero": [{"sensorCurrent": 0}, {"sensorCurrent": 0}],
+            "ready": [{"sensorCurrent": 2}],
+            "stream": [{}],
+            "stopped": [{}],
+        }
+        devices["trigger"] = [{"id": key, "state": False} for key in samples]
+        instance = self.coordinator(devices)
+        self.addAsyncCleanup(instance.async_stop_state_reconciliation)
+        instance.set_mqtt_connected(True)
+        instance._streaming = True
+        instance.api.request = mock.AsyncMock(return_value={})
+
+        async def sample(key):
+            return True, samples[key].pop(0)
+
+        instance.api.trigger_sample = mock.AsyncMock(side_effect=sample)
+        for key in samples:
+            instance.handle_mqtt_message("hub-expected", "trigger", key, "st", {"s": 1})
+        instance.monitor_tools()
+        await asyncio.sleep(0)
+        # Simulate a power event arriving during the retry delay.
+        instance.tool_currents["stream"] = {"sensorCurrent": 7}
+        instance.handle_mqtt_message("hub-expected", "trigger", "stopped", "st", {"s": 0})
+        instance.monitor_tools()
+        await asyncio.wait_for(asyncio.gather(*instance._meters.values()), 4)
+        instance.monitor_tools()
+        self.assertFalse(instance._meters)
+        self.assertFalse(any(samples.values()))
+        self.assertEqual(instance.api.trigger_sample.await_count, 9)
+        self.assertEqual(
+            {key: row["sensorCurrent"] for key, row in instance.tool_currents.items()},
+            {"empty": 4, "zero": 5, "stillzero": 0, "ready": 2, "stream": 7},
+        )
+
     def test_metered_trigger_types(self):
         for kind in ("Laser 120v", "Laser 220v", "Solenoid", "CT"):
             self.assertTrue(coordinator_module.supports_current({"triggerType": kind}))

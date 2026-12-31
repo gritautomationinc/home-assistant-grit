@@ -121,6 +121,7 @@ _GRITLOCK_STARTUP_RETRY_WINDOW = _RECONCILIATION_PASS_TIMEOUT + _GRITLOCK_STARTU
 _STARTUP_WARNING_INTERVAL = 60.0
 _STARTUP_LOCK_SETTLE_GRACE = 2 * _GRITLOCK_SETTLE_TIME
 _GATE_RETRY_INTERVAL = 30.0
+_TOOL_CURRENT_RETRY_DELAY = 2.0
 # Allow the Hub backend to finish starting after its broker reconnects.
 _STARTUP_REQUEST_RETRY_DELAY = 45.0
 _STARTUP_LOCK_WARNING_GRACE = (
@@ -3946,11 +3947,20 @@ class GritHubCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     async def _read_tool(self, key):
         first_sample = True
+        retry_start = False
         while self._meters.get(key) is asyncio.current_task():
             try:
                 async with self._meter_slots:
                     before = self.mqtt_receive_sequence
                     previous = self.tool_currents.get(key)
+                    row = next((r for r in self.data["devices"]["trigger"]
+                                if _telemetry_identifier(r) == key), None)
+                    was_running = row is not None and self.tool_running(row) is True
+                    if retry_start and self._streaming and (
+                        not was_running or (previous or {}).get("sensorCurrent", 0) > 0
+                    ):
+                        self._meters.pop(key, None)
+                        return
                     running, value = await self.api.trigger_sample(key)
             except GritHubApiError:
                 running, value = None, {}
@@ -3961,9 +3971,8 @@ class GritHubCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 return
             live = row.get(MQTT_STATE_KEY, {})
             observed = live.get(_FIELD_OBSERVATIONS_KEY, {}).get("state", 0)
-            # The first REST response can still reflect the moment before MQTT start.
-            initial_start = first_sample and live.get("state") is True
-            first_sample = False
+            # Startup REST samples can still reflect the moment before MQTT start.
+            initial_start = (first_sample or retry_start) and live.get("state") is True
             if observed <= before and running is not None and not initial_start:
                 self._tool_snapshot[key] = running
                 live.pop("state", None)
@@ -3971,14 +3980,25 @@ class GritHubCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             else:
                 self._tool_snapshot.setdefault(key, None)
             self._idle_checks.pop(key, None)
+            # A repeated running report doesn't invalidate current for the same
+            # run. A stop cancels this reader, and a newer stream reading wins.
+            same_run = was_running and self.tool_running(row) is True
             if self.tool_currents.get(key) is previous:
-                self.tool_currents[key] = value if observed <= before else {}
-            if self._streaming:
+                if observed > before and not same_run:
+                    self.tool_currents[key] = {}
+                elif not retry_start or "sensorCurrent" in value:
+                    self.tool_currents[key] = value
+            retry_start = (
+                first_sample and self._streaming and self.tool_running(row) is True
+                and not self.tool_currents.get(key, {}).get("sensorCurrent")
+            )
+            first_sample = False
+            if self._streaming and not retry_start:
                 self._meters.pop(key, None)
             self.async_update_listeners()
             if self._meters.get(key) is not asyncio.current_task():
                 return
-            await asyncio.sleep(self._meter_interval)
+            await asyncio.sleep(_TOOL_CURRENT_RETRY_DELAY if retry_start else self._meter_interval)
 
     async def _read_daily_tools(self):
         """Use the Hub's local day and recorded intervals, independent of live samples."""

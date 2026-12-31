@@ -3,6 +3,11 @@
 All notable project changes are recorded here. This project uses semantic
 versioning for public releases.
 
+## 0.7.3 — 2026-12-31
+
+- When the live stream is connected and a running tool's first current reading is missing or 0 A, check once more after two seconds. Skip the retry if the tool stops or a positive reading arrives.
+- Keep valid current readings when the tool repeats its running status during a read. Newer live readings still take precedence.
+
 ## 0.7.2 — 2026-12-30
 
 - Give GRIT time to finish starting after MQTT reconnects. Retry incomplete device and GRITLock startup readings once before logging warnings; persistent failures still warn.
